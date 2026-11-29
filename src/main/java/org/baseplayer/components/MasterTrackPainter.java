@@ -55,9 +55,9 @@ public class MasterTrackPainter {
 
   /** Chromosome-scoped multi-resolution density; rebuilt on load / filter / track set. */
   private volatile VariantDensityPyramid pyramid;
-  private volatile boolean pyramidRebuildPending;
-  private volatile boolean pyramidBusy = false;
-  private volatile int pyramidGeneration = 0;
+  private final org.baseplayer.util.CoalescingJob pyramidJob =
+      new org.baseplayer.util.CoalescingJob();
+  private volatile DrawStack pendingPyramidStack;
 
   private final CanvasColorLegend colorLegend = new CanvasColorLegend();
   /** Site-context + mod-type toggles for methylation aggregates / marks. */
@@ -125,10 +125,8 @@ public class MasterTrackPainter {
 
   public void clearVariantList() {
     this.variantList = null;
-    pyramidGeneration++;
+    pyramidJob.invalidate();
     pyramid = null;
-    pyramidBusy = false;
-    pyramidRebuildPending = false;
     clearPreciseBarsCache();
   }
 
@@ -164,9 +162,7 @@ public class MasterTrackPainter {
   public void forceCalculateDensity(DrawStack drawStack) {
     if (!sampleRegistry.shouldPaintMasterAggregates()) {
       pyramid = null;
-      pyramidGeneration++;
-      pyramidBusy = false;
-      pyramidRebuildPending = false;
+      pyramidJob.invalidate();
       return;
     }
     pyramid = null;
@@ -2002,53 +1998,57 @@ public class MasterTrackPainter {
     }
     // Never stack concurrent builds — each allocates multi-level BitSets for the
     // whole chromosome. Only force/filter requests coalesce into a follow-up build.
-    if (pyramidBusy) {
+    pendingPyramidStack = drawStack;
+    if (pyramidJob.isRunning()) {
       if (force) {
-        pyramidRebuildPending = true;
+        pyramidJob.armPending();
       }
       return;
     }
+    pyramidJob.request(this::startPyramidBuild);
+  }
 
-    pyramidRebuildPending = false;
-    final int myGeneration = ++pyramidGeneration;
-    pyramidBusy = true;
+  private void startPyramidBuild(int gen) {
+    DrawStack drawStack = pendingPyramidStack;
+    VariantList variants = this.variantList;
+    if (variants == null || variants.isEmpty() || drawStack == null) {
+      pyramidJob.finished(gen, this::startPyramidBuild);
+      return;
+    }
+    VcfManager vcfMgr = VcfManager.getInstance();
+    int filterGen = vcfMgr.getFilterGeneration();
+    List<Integer> displayed = sampleRegistry.getDisplayedTrackIndices();
+    int groupsRev = sampleRegistry.sampleGroupsRevisionProperty().get();
+    int displayedFp = 31 * VariantDensityPyramid.fingerprintDisplayedTracks(displayed) + groupsRev;
+    variants.ensureVisibleChain(vcfMgr.getCurrentFilter());
+    int chainGen = variants.getVisibleChainGeneration();
     final VariantFilter filter = vcfMgr.getCurrentFilter();
     final Map<SampleTrack, Integer> displayedMap = VariantDensityPyramid.displayedTrackMap(
         displayed, sampleRegistry.getSampleTracks());
     final long chromLen = Math.max(2L, (long) Math.ceil(drawStack.chromSize));
-    final int buildFilterGen = filterGen;
-    final int buildChainGen = chainGen;
-    final int buildDisplayedFp = displayedFp;
+    final int myGeneration = gen;
 
     Thread t = new Thread(() -> {
       try {
         VariantDensityPyramid built = VariantDensityPyramid.build(
             variants, filter, displayedMap, chromLen,
-            buildFilterGen, buildChainGen, buildDisplayedFp, sampleRegistry);
+            filterGen, chainGen, displayedFp, sampleRegistry);
         Platform.runLater(() -> {
-          if (myGeneration != pyramidGeneration) {
+          if (myGeneration != pyramidJob.generation()) {
             return;
           }
           pyramid = built;
-          pyramidBusy = false;
           redrawCallback.run();
-          if (pyramidRebuildPending) {
-            pyramidRebuildPending = false;
-            ensurePyramidAsync(drawStack, true);
-          }
+          pyramidJob.finished(myGeneration, this::startPyramidBuild);
         });
       } catch (Exception e) {
         System.err.println("Density pyramid build failed: " + e.getMessage());
         e.printStackTrace();
         Platform.runLater(() -> {
-          if (myGeneration != pyramidGeneration) {
+          if (myGeneration != pyramidJob.generation()) {
             return;
           }
-          pyramidBusy = false;
-          if (pyramidRebuildPending) {
-            pyramidRebuildPending = false;
-            ensurePyramidAsync(drawStack, true);
-          }
+          pyramidJob.finished(myGeneration, this::startPyramidBuild);
         });
       }
     }, "density-pyramid");

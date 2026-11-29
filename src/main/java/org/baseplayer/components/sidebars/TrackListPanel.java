@@ -117,8 +117,16 @@ public abstract class TrackListPanel extends SidebarContentPanel {
     draw();
   }
 
+  private final Runnable paintTask = this::paintNow;
+  private final Runnable reactivePaintTask = this::paintReactiveNow;
+
   @Override
   public final void draw() {
+    org.baseplayer.draw.PaintScheduler.request(paintTask);
+  }
+
+  /** Synchronous paint body — only for {@link PaintScheduler} / parent paintNow. */
+  final void paintNow() {
     double panelWidth = canvas.getWidth();
     double panelHeight = canvas.getHeight();
 
@@ -134,6 +142,10 @@ public abstract class TrackListPanel extends SidebarContentPanel {
 
   @Override
   protected final void drawReactive() {
+    org.baseplayer.draw.PaintScheduler.request(reactivePaintTask);
+  }
+
+  private void paintReactiveNow() {
     double panelWidth = reactiveCanvas.getWidth();
     double panelHeight = reactiveCanvas.getHeight();
     reactiveGc.clearRect(0, 0, panelWidth, panelHeight);

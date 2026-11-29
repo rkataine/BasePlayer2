@@ -91,7 +91,7 @@ public class CoverageCalculator {
     }
 
     // Don't start new fetch during active navigation
-    if (stack.nav.navigating || CytobandCanvas.isDragging || stack.nav.animationRunning) {
+    if (!stack.nav.mayFetch() || CytobandCanvas.isDragging) {
       return cached; // return stale or null
     }
 

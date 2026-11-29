@@ -137,20 +137,18 @@ public final class ExportCoordinator {
         if (lastDir != null) {
             try {
                 chooser.setInitialDirectory(lastDir);
-            } catch (IllegalArgumentException ignored) {
+            } catch (IllegalArgumentException _) {
                 // Directory unavailable; FileChooser uses its default.
             }
         }
 
         Stage stage = stageSupplier.get();
         Window chooserOwner = stage != null ? stage : MainApp.stage;
-        org.baseplayer.analysis.ui.SignalPatternHeatmap.prepareForNativeDialog();
-        org.baseplayer.analysis.ui.SignalPatternHeatmap.raiseWindow(chooserOwner);
+        org.baseplayer.ui.WindowSuspender.raiseWindow(chooserOwner);
         File chosen;
-        try {
+        try (org.baseplayer.ui.WindowSuspender _ =
+            org.baseplayer.ui.WindowSuspender.suspend(chooserOwner)) {
             chosen = chooser.showSaveDialog(chooserOwner);
-        } finally {
-            org.baseplayer.analysis.ui.SignalPatternHeatmap.restoreAfterNativeDialog(chooserOwner);
         }
         if (chosen == null) {
             return;

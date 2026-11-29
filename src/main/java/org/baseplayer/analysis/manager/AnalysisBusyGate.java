@@ -19,7 +19,7 @@ import javafx.stage.Window;
  * ({@link VariantBusyOverlay}) plus {@link org.baseplayer.services.LoadingManager}
  * owner-stage resolution.
  * <p>
- * Do not add timers or suppress flags here — show/hide stays on this gate.
+ * Busy truth is {@link ThreadRunner} active tasks (annotate-all is one tracked gate).
  */
 public final class AnalysisBusyGate implements AnalysisBusyRunner {
 
@@ -27,6 +27,7 @@ public final class AnalysisBusyGate implements AnalysisBusyRunner {
     private Supplier<Stage> stageSupplier = () -> null;
     private BooleanSupplier disposed = () -> false;
     private Runnable onThreadRunnerIdle;
+    private ThreadRunner.RunnerTask annotationGate;
 
     public void install(
             VariantBusyOverlay.Nodes nodes,
@@ -63,18 +64,17 @@ public final class AnalysisBusyGate implements AnalysisBusyRunner {
             ? statusMessage.trim()
             : "Working…";
         overlay.cancelDelayedLoadingModal();
-        overlay.setAllChromosomeAnnotationRunning(true);
         overlay.setStatusMessage(message);
         overlay.lockFilterControls(true);
 
-        ThreadRunner.RunnerTask gate = ThreadRunner.get().track(
-            message,
-            this::finishChrome);
-        overlay.setAllChromosomeAnnotationTask(gate);
+        annotationGate = ThreadRunner.get().track(message, this::finishChrome);
+        overlay.setProgressTask(annotationGate);
         overlay.syncBusyOverlay();
 
         Platform.runLater(() -> {
-            if (gate.isCancelled() || gate.isCompleted()) {
+            if (annotationGate == null
+                || annotationGate.isCancelled()
+                || annotationGate.isCompleted()) {
                 return;
             }
             if (work == null) {
@@ -88,7 +88,7 @@ public final class AnalysisBusyGate implements AnalysisBusyRunner {
     }
 
     public void complete() {
-        ThreadRunner.RunnerTask task = overlay.getAllChromosomeAnnotationTask();
+        ThreadRunner.RunnerTask task = annotationGate;
         if (task != null) {
             task.setProgressSuffix("");
             if (!task.isCompleted()) {
@@ -104,8 +104,8 @@ public final class AnalysisBusyGate implements AnalysisBusyRunner {
             Platform.runLater(this::finishChrome);
             return;
         }
-        overlay.setAllChromosomeAnnotationRunning(false);
-        overlay.setAllChromosomeAnnotationTask(null);
+        annotationGate = null;
+        overlay.setProgressTask(null);
         overlay.lockFilterControls(false);
         overlay.hide();
         org.baseplayer.project.ProjectSessionState.get().markDirty();
@@ -145,19 +145,27 @@ public final class AnalysisBusyGate implements AnalysisBusyRunner {
     }
 
     public boolean isAllChromosomeAnnotationRunning() {
-        return overlay.isAllChromosomeAnnotationRunning();
+        return annotationGate != null
+            && !annotationGate.isCompleted()
+            && !annotationGate.isCancelled();
     }
 
     public ThreadRunner.RunnerTask getAllChromosomeAnnotationTask() {
-        return overlay.getAllChromosomeAnnotationTask();
+        return annotationGate;
     }
 
     public void setAllChromosomeAnnotationTask(ThreadRunner.RunnerTask task) {
-        overlay.setAllChromosomeAnnotationTask(task);
+        annotationGate = task;
+        overlay.setProgressTask(task);
     }
 
     public void setAllChromosomeAnnotationRunning(boolean running) {
-        overlay.setAllChromosomeAnnotationRunning(running);
+        // Busy truth is ThreadRunner; keep API for callers that flip chrome only.
+        if (!running) {
+            annotationGate = null;
+            overlay.setProgressTask(null);
+        }
+        overlay.syncBusyOverlay();
     }
 
     public void setStatusMessage(String message) {

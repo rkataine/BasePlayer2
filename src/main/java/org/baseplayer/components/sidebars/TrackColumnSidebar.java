@@ -191,16 +191,23 @@ public abstract class TrackColumnSidebar extends SidebarBase {
     return trackViewportRegistry;
   }
 
+  private final Runnable paintTask = this::paintNow;
+  private final Runnable masterHeaderPaintTask = this::paintMasterHeaderNow;
+
   @Override
   public void draw() {
+    org.baseplayer.draw.PaintScheduler.request(paintTask);
+  }
+
+  private void paintNow() {
     syncMasterHeaderRenderState();
-    drawMasterHeader();
-    getTrackListPanel().draw();
+    paintMasterHeaderNow();
+    getTrackListPanel().paintNow();
   }
 
   @Override
   protected void drawContent() {
-    getTrackListPanel().draw();
+    getTrackListPanel().paintNow();
   }
 
   @Override
@@ -733,6 +740,10 @@ public abstract class TrackColumnSidebar extends SidebarBase {
   }
 
   private void drawMasterHeader() {
+    org.baseplayer.draw.PaintScheduler.request(masterHeaderPaintTask);
+  }
+
+  private void paintMasterHeaderNow() {
     double w = masterHeaderCanvas.getWidth();
     double h = masterHeaderCanvas.getHeight();
     if (w <= 0 || h <= 0) {

@@ -1,5 +1,6 @@
 package org.baseplayer.components.sidebars;
 
+import org.baseplayer.draw.PaintScheduler;
 import org.baseplayer.ui.theme.AppTheme;
 
 import javafx.geometry.Pos;
@@ -43,6 +44,9 @@ public abstract class SidebarBase {
   private boolean settingsHovered;
   private boolean addHovered;
   private boolean hasDefaultHeader = true;
+  private final Runnable paintTask = this::paintNow;
+  private final Runnable headerPaintTask = this::paintHeaderNow;
+  private final Runnable headerHoverPaintTask = this::paintHeaderHoverNow;
 
   // ── Constants ─────────────────────────────────────────────────────────────
 
@@ -122,19 +126,27 @@ public abstract class SidebarBase {
 
   // ── Public API ────────────────────────────────────────────────────────────
 
-  /** Repaint the whole sidebar. */
+  /** Request a full sidebar repaint. */
   public void draw() {
-    drawHeader();
+    PaintScheduler.request(paintTask);
+  }
+
+  private void paintNow() {
+    paintHeaderNow();
     drawContent();
   }
 
   // ── Header drawing ────────────────────────────────────────────────────────
 
   /**
-   * Draw the standard header bar.  Does nothing if the subclass replaced the
+   * Request the standard header bar paint.  Does nothing if the subclass replaced the
    * header content via {@link #replaceHeaderContent}.
    */
   protected void drawHeader() {
+    PaintScheduler.request(headerPaintTask);
+  }
+
+  private void paintHeaderNow() {
     if (!hasDefaultHeader || headerCanvas == null) return;
 
     double w = headerCanvas.getWidth();
@@ -211,6 +223,10 @@ public abstract class SidebarBase {
   // ── Header hover overlay ──────────────────────────────────────────────────
 
   private void drawHeaderHover() {
+    PaintScheduler.request(headerHoverPaintTask);
+  }
+
+  private void paintHeaderHoverNow() {
     if (!hasDefaultHeader || headerReactiveCanvas == null) return;
 
     double w = headerReactiveCanvas.getWidth();

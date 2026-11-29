@@ -14,6 +14,7 @@ import org.baseplayer.variant.VariantFilter;
 import org.baseplayer.variant.VariantList;
 import org.baseplayer.variant.VcfVariantType;
 import org.baseplayer.variant.ui.components.ControlFilesPanel;
+import org.baseplayer.util.EventGate;
 import org.baseplayer.variant.ui.components.VariantClassWorkspace;
 
 import javafx.application.Platform;
@@ -32,7 +33,8 @@ final class ManagerContext {
     VcfManager vcfManager;
     Stage stage;
     volatile boolean disposed;
-    boolean suppressFilterApplyEvents;
+    /** Suppresses filter-apply listeners during programmatic UI sync. */
+    final EventGate filterEvents = new EventGate();
 
     VariantList sourceVariants;
     List<VcfManager.CachedChromosomeVariants> sourceVariantLists = List.of();
@@ -125,14 +127,10 @@ final class ManagerContext {
     }
 
     void syncSharedSampleRangeBounds() {
-        boolean previousSuppress = suppressFilterApplyEvents;
-        suppressFilterApplyEvents = true;
-        try {
+        try (EventGate _ = filterEvents.suppress()) {
             for (VariantClassWorkspace ws : workspaces()) {
                 ws.syncSharedSampleRangeBounds();
             }
-        } finally {
-            suppressFilterApplyEvents = previousSuppress;
         }
     }
 

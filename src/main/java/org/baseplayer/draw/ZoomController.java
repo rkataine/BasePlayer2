@@ -1,5 +1,6 @@
 package org.baseplayer.draw;
 
+
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -27,7 +28,7 @@ import javafx.scene.text.Font;
 /**
  * Owns genomic zoom: glass-pane curtain/line painting, scroll/button zoom math,
  * and snapshot zoom animation. Each {@link GenomicCanvas} holds one instance;
- * the main-split glass overlay is shared statically.
+ * the main-split glass overlay is an {@link OverlayLayer} installed once.
  */
 public final class ZoomController {
 
@@ -35,9 +36,7 @@ public final class ZoomController {
   private static final double CLOSE_ZOOM_NO_ANIMATION_FACTOR = 3.0;
   private static final long ZOOM_ANIMATION_NANOS = 120_000_000L;
 
-  private static Canvas glassCanvas;
-  private static GraphicsContext glassGc;
-  private static Object glassOwner;
+  private static OverlayLayer glassLayer;
   private static StackPane glassHost;
 
   private final GenomicCanvas canvas;
@@ -48,15 +47,22 @@ public final class ZoomController {
   private double pendingZoomStart = Double.NaN;
   private double pendingZoomEnd = Double.NaN;
 
+  /** Snapshot zoom preview — painted only via {@link GenomicCanvas#paintReactive()}. */
+  private Image previewSnapshot;
+  private double previewSourceStart;
+  private double previewSourceEnd;
+  private double previewCurrentStart;
+  private double previewCurrentEnd;
+
   ZoomController(GenomicCanvas canvas) {
     this.canvas = canvas;
   }
 
   // ── Glass overlay (main split) ───────────────────────────────────────────
 
-  /** Install a mouse-transparent glass canvas over {@code mainSplit}. */
+  /** Install a mouse-transparent glass overlay over {@code mainSplit}. */
   public static void installGlass(SplitPane mainSplit) {
-    if (mainSplit == null || glassCanvas != null) {
+    if (mainSplit == null || glassLayer != null) {
       return;
     }
     Parent parent = mainSplit.getParent();
@@ -74,38 +80,23 @@ public final class ZoomController {
     vbox.getChildren().set(index, host);
     host.getChildren().add(mainSplit);
 
-    Canvas glass = new Canvas();
-    glass.setManaged(false);
-    glass.setMouseTransparent(true);
-    glass.widthProperty().bind(host.widthProperty());
-    glass.heightProperty().bind(host.heightProperty());
-    host.getChildren().add(glass);
-
     glassHost = host;
-    glassCanvas = glass;
-    glassGc = glass.getGraphicsContext2D();
-    glassOwner = null;
-    host.widthProperty().addListener((obs, o, n) -> clearGlassPixels());
-    host.heightProperty().addListener((obs, o, n) -> clearGlassPixels());
+    glassLayer = new OverlayLayer(host, true);
   }
 
-  /** Host StackPane that contains {@code mainSplit} and the zoom glass canvas. */
+  /** Host StackPane that contains {@code mainSplit} and the zoom glass overlay. */
   public static StackPane getGlassHost() {
     return glassHost;
   }
 
-  public static void clearGlass(Object owner) {
-    if (owner != null && owner == glassOwner) {
-      glassOwner = null;
-      clearGlassPixels();
-    }
+  public static OverlayLayer getGlassLayer() {
+    return glassLayer;
   }
 
-  private static void clearGlassPixels() {
-    if (glassCanvas == null || glassGc == null) {
-      return;
+  public static void clearGlass(Object owner) {
+    if (glassLayer != null) {
+      glassLayer.release(owner);
     }
-    glassGc.clearRect(0, 0, glassCanvas.getWidth(), glassCanvas.getHeight());
   }
 
   public static boolean drawCurtain(
@@ -115,11 +106,9 @@ public final class ZoomController {
       double localX2,
       List<? extends Node> targets,
       String spanLabel) {
-    if (glassCanvas == null || glassGc == null || sourceNode == null) {
+    if (glassLayer == null || sourceNode == null) {
       return false;
     }
-    glassOwner = owner;
-    clearGlassPixels();
 
     // X comes only from the gesture source — target canvases can have different
     // widths/offsets, so reusing source localX in each node space misplaces rects.
@@ -161,36 +150,44 @@ public final class ZoomController {
       return false;
     }
 
-    glassGc.setFill(DrawColors.ZOOM_GRADIENT);
-    glassGc.setStroke(Color.DODGERBLUE);
-    glassGc.fillRect(x, minY, w, h);
-    glassGc.strokeRect(x, minY, w, h);
+    final double fx = x;
+    final double fw = w;
+    final double fMinY = minY;
+    final double fh = h;
+    final String label = spanLabel;
+    final double canvasW = glassLayer.getCanvas().getWidth();
+    glassLayer.claim(owner, gc -> {
+      gc.setFill(DrawColors.ZOOM_GRADIENT);
+      gc.setStroke(Color.DODGERBLUE);
+      gc.fillRect(fx, fMinY, fw, fh);
+      gc.strokeRect(fx, fMinY, fw, fh);
 
-    if (spanLabel != null && !spanLabel.isBlank()) {
-      double labelW = spanLabel.length() * 7.2 + 12;
-      double labelH = 18;
-      double lx = x + w * 0.5 - labelW * 0.5;
-      if (lx < 4) {
-        lx = 4;
+      if (label != null && !label.isBlank()) {
+        double labelW = label.length() * 7.2 + 12;
+        double labelH = 18;
+        double lx = fx + fw * 0.5 - labelW * 0.5;
+        if (lx < 4) {
+          lx = 4;
+        }
+        if (lx + labelW > canvasW - 4) {
+          lx = canvasW - labelW - 4;
+        }
+        double labelY = fMinY + 6;
+        gc.setFill(Color.rgb(20, 20, 26, 0.82));
+        gc.fillRoundRect(lx, labelY, labelW, labelH, 6, 6);
+        gc.setStroke(Color.rgb(220, 230, 255, 0.85));
+        gc.strokeRoundRect(lx + 0.5, labelY + 0.5, labelW - 1, labelH - 1, 6, 6);
+        gc.setFill(Color.rgb(242, 246, 255, 0.98));
+        gc.setFont(Font.font("Segoe UI", 11));
+        gc.fillText(label, lx + 6, labelY + 12.5);
       }
-      if (lx + labelW > glassCanvas.getWidth() - 4) {
-        lx = glassCanvas.getWidth() - labelW - 4;
-      }
-      double labelY = minY + 6;
-      glassGc.setFill(Color.rgb(20, 20, 26, 0.82));
-      glassGc.fillRoundRect(lx, labelY, labelW, labelH, 6, 6);
-      glassGc.setStroke(Color.rgb(220, 230, 255, 0.85));
-      glassGc.strokeRoundRect(lx + 0.5, labelY + 0.5, labelW - 1, labelH - 1, 6, 6);
-      glassGc.setFill(Color.rgb(242, 246, 255, 0.98));
-      glassGc.setFont(Font.font("Segoe UI", 11));
-      glassGc.fillText(spanLabel, lx + 6, labelY + 12.5);
-    }
+    });
     return true;
   }
 
   public static boolean drawLine(
       Object owner, Node sourceNode, double x1, double y1, double x2, double y2) {
-    if (glassCanvas == null || glassGc == null || sourceNode == null) {
+    if (glassLayer == null || sourceNode == null) {
       return false;
     }
     Point2D a = toGlass(sourceNode, x1, y1);
@@ -198,20 +195,24 @@ public final class ZoomController {
     if (a == null || b == null) {
       return false;
     }
-    glassOwner = owner;
-    clearGlassPixels();
-    glassGc.setStroke(Color.DODGERBLUE);
-    glassGc.setLineWidth(1.2);
-    glassGc.strokeLine(a.getX(), a.getY(), b.getX(), b.getY());
+    final double ax = a.getX();
+    final double ay = a.getY();
+    final double bx = b.getX();
+    final double by = b.getY();
+    glassLayer.claim(owner, gc -> {
+      gc.setStroke(Color.DODGERBLUE);
+      gc.setLineWidth(1.2);
+      gc.strokeLine(ax, ay, bx, by);
+    });
     return true;
   }
 
   private static Point2D toGlass(Node node, double localX, double localY) {
     Point2D scene = node.localToScene(localX, localY);
-    if (scene == null || glassCanvas == null) {
+    if (scene == null || glassLayer == null) {
       return null;
     }
-    return glassCanvas.sceneToLocal(scene);
+    return glassLayer.sceneToLocal(scene);
   }
 
   // ── Per-canvas gesture / animation ───────────────────────────────────────
@@ -221,6 +222,23 @@ public final class ZoomController {
     return zoomDrag || lineZoomer
         || stack.nav.lineZoomerActive
         || stack.nav.animationRunning;
+  }
+
+  /**
+   * If a snapshot zoom animation is active for this canvas, paint it onto the
+   * reactive layer and return true (hover overlays must not clear over it).
+   */
+  boolean paintReactivePreviewIfActive() {
+    if (previewSnapshot == null || !canvas.drawStack.nav.animationRunning) {
+      return false;
+    }
+    paintPreview(canvas, previewSnapshot,
+        previewSourceStart, previewSourceEnd, previewCurrentStart, previewCurrentEnd);
+    return true;
+  }
+
+  private void clearPreviewState() {
+    previewSnapshot = null;
   }
 
   boolean isZoomDrag() {
@@ -381,6 +399,10 @@ public final class ZoomController {
 
     stack.nav.animationRunning = true;
     stack.nav.navigating = true;
+    for (Map.Entry<GenomicCanvas, Image> entry : snapshots.entrySet()) {
+      entry.getKey().zoomController.setPreviewSnapshot(
+          entry.getValue(), sourceStart, sourceEnd, sourceStart, sourceEnd);
+    }
     final long[] startNanos = { -1L };
 
     zoomPreviewTimer = new AnimationTimer() {
@@ -392,15 +414,16 @@ public final class ZoomController {
         double t = Math.min(1.0, (now - startNanos[0]) / (double) ZOOM_ANIMATION_NANOS);
         double currentStart = sourceStart + (targetStart - sourceStart) * t;
         double currentEnd = sourceEnd + (targetEnd - sourceEnd) * t;
-        for (Map.Entry<GenomicCanvas, Image> entry : snapshots.entrySet()) {
-          paintPreview(entry.getKey(), entry.getValue(),
-              sourceStart, sourceEnd, currentStart, currentEnd);
+        for (GenomicCanvas target : snapshots.keySet()) {
+          target.zoomController.updatePreviewTransform(currentStart, currentEnd);
+          target.requestReactive();
         }
         if (t >= 1.0) {
           stop();
           zoomPreviewTimer = null;
           for (GenomicCanvas target : snapshots.keySet()) {
-            target.clearReactive();
+            target.zoomController.clearPreviewState();
+            target.requestReactive();
           }
           stack.nav.animationRunning = false;
           stack.nav.navigating = false;
@@ -411,6 +434,21 @@ public final class ZoomController {
       }
     };
     zoomPreviewTimer.start();
+  }
+
+  private void setPreviewSnapshot(
+      Image snapshot, double sourceStart, double sourceEnd,
+      double currentStart, double currentEnd) {
+    this.previewSnapshot = snapshot;
+    this.previewSourceStart = sourceStart;
+    this.previewSourceEnd = sourceEnd;
+    this.previewCurrentStart = currentStart;
+    this.previewCurrentEnd = currentEnd;
+  }
+
+  private void updatePreviewTransform(double currentStart, double currentEnd) {
+    this.previewCurrentStart = currentStart;
+    this.previewCurrentEnd = currentEnd;
   }
 
   private boolean shouldSkipZoomAnimation(double targetStart, double targetEnd) {
@@ -431,7 +469,8 @@ public final class ZoomController {
     DrawStack stack = canvas.drawStack;
     boolean hadPreview = stack.nav.animationRunning;
     for (GenomicCanvas target : previewTargets(stack, canvas)) {
-      target.clearReactive();
+      target.zoomController.clearPreviewState();
+      target.requestReactive();
     }
     if (hadPreview) {
       stack.nav.animationRunning = false;

@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.baseplayer.draw.DrawStack;
+import org.baseplayer.draw.PaintScheduler;
 import org.baseplayer.draw.ZoomController;
 import org.baseplayer.features.Track;
 import org.baseplayer.samples.Sample;
@@ -58,16 +59,78 @@ public final class SampleTrackControls {
     FEATURE
   }
 
-  private static boolean installed;
-  private static Canvas overlayCanvas;
-  private static final List<Hit> overlayHits = new ArrayList<>();
-  private static int activeTrackIndex = -1;
-  private static OverlayTarget activeTarget = OverlayTarget.SAMPLE;
-  private static boolean pointerOverOverlay;
-  private static String hoveredOverlayId;
-  private static PauseTransition hideDelay;
+  /** Single installed glass strip (positioned interactive canvas — not a full-host OverlayLayer). */
+  private static GlassStrip glass;
 
   private SampleTrackControls() {}
+
+  private static final class GlassStrip {
+    final Canvas overlayCanvas;
+    final List<Hit> overlayHits = new ArrayList<>();
+    final Runnable paintTask = this::paintNow;
+    int activeTrackIndex = -1;
+    OverlayTarget activeTarget = OverlayTarget.SAMPLE;
+    boolean pointerOverOverlay;
+    String hoveredOverlayId;
+    PauseTransition hideDelay;
+    boolean pendingVisible;
+    boolean pendingShowReload;
+    boolean pendingShowPlayStop;
+
+    GlassStrip(StackPane host) {
+      overlayCanvas = new Canvas();
+      overlayCanvas.setManaged(false);
+      overlayCanvas.setVisible(false);
+      overlayCanvas.setMouseTransparent(false);
+      host.getChildren().add(overlayCanvas);
+
+      hideDelay = new PauseTransition(HIDE_DELAY);
+      hideDelay.setOnFinished(e -> {
+        if (!pointerOverOverlay) {
+          hide();
+        }
+      });
+    }
+
+    void requestPaint(boolean trackVisible, boolean showReload, boolean showPlayStop) {
+      pendingVisible = trackVisible;
+      pendingShowReload = showReload;
+      pendingShowPlayStop = showPlayStop;
+      PaintScheduler.request(paintTask);
+    }
+
+    private void paintNow() {
+      if (!overlayCanvas.isVisible()) {
+        return;
+      }
+      GraphicsContext gc = overlayCanvas.getGraphicsContext2D();
+      gc.clearRect(0, 0, overlayCanvas.getWidth(), overlayCanvas.getHeight());
+      overlayHits.clear();
+      overlayHits.addAll(drawOverlay(
+          gc,
+          OVERLAY_PAD,
+          OVERLAY_PAD,
+          pendingVisible,
+          pendingShowReload,
+          pendingShowPlayStop,
+          org.baseplayer.features.BedVariantAnnotation.isFilterRunning(),
+          org.baseplayer.features.BedVariantAnnotation.isFilterBusy(),
+          org.baseplayer.features.BedVariantAnnotation.busyAngleDeg(),
+          hoveredOverlayId));
+    }
+
+    void hide() {
+      activeTrackIndex = -1;
+      activeTarget = OverlayTarget.SAMPLE;
+      hoveredOverlayId = null;
+      overlayHits.clear();
+      pointerOverOverlay = false;
+      overlayCanvas.setVisible(false);
+      overlayCanvas.setWidth(0);
+      overlayCanvas.setHeight(0);
+      PaintScheduler.request(paintTask);
+    }
+  }
 
   public static boolean fitsInSidebar(double rowHeight) {
     return rowHeight >= MIN_ROW_HEIGHT_FOR_SIDEBAR;
@@ -123,44 +186,32 @@ public final class SampleTrackControls {
    * Call once after {@link ZoomController#installGlass}.
    */
   public static void installGlassOverlay() {
-    if (installed) {
+    if (glass != null) {
       return;
     }
     StackPane host = ZoomController.getGlassHost();
     if (host == null) {
       return;
     }
-    installed = true;
-
-    overlayCanvas = new Canvas();
-    overlayCanvas.setManaged(false);
-    overlayCanvas.setVisible(false);
-    overlayCanvas.setMouseTransparent(false);
-    host.getChildren().add(overlayCanvas);
-
-    hideDelay = new PauseTransition(HIDE_DELAY);
-    hideDelay.setOnFinished(e -> {
-      if (!pointerOverOverlay) {
-        hideGlassOverlay();
-      }
-    });
+    glass = new GlassStrip(host);
+    Canvas overlayCanvas = glass.overlayCanvas;
 
     overlayCanvas.addEventHandler(MouseEvent.MOUSE_ENTERED, e -> {
-      pointerOverOverlay = true;
+      glass.pointerOverOverlay = true;
       cancelHideDelay();
     });
     overlayCanvas.addEventHandler(MouseEvent.MOUSE_EXITED, e -> {
-      pointerOverOverlay = false;
-      hoveredOverlayId = null;
+      glass.pointerOverOverlay = false;
+      glass.hoveredOverlayId = null;
       paintOverlayCanvas();
       scheduleHideIfNeeded();
     });
     overlayCanvas.addEventHandler(MouseEvent.MOUSE_MOVED, e -> {
-      Hit hit = findHit(overlayHits, e.getX(), e.getY());
+      Hit hit = findHit(glass.overlayHits, e.getX(), e.getY());
       String next = hit != null ? hit.id() : null;
       overlayCanvas.setCursor(hit != null ? Cursor.HAND : Cursor.DEFAULT);
-      if (!java.util.Objects.equals(next, hoveredOverlayId)) {
-        hoveredOverlayId = next;
+      if (!java.util.Objects.equals(next, glass.hoveredOverlayId)) {
+        glass.hoveredOverlayId = next;
         paintOverlayCanvas();
       }
     });
@@ -168,20 +219,20 @@ public final class SampleTrackControls {
       if (e.getButton() != MouseButton.PRIMARY || e.getClickCount() != 1) {
         return;
       }
-      Hit hit = findHit(overlayHits, e.getX(), e.getY());
-      if (hit == null || activeTrackIndex < 0) {
+      Hit hit = findHit(glass.overlayHits, e.getX(), e.getY());
+      if (hit == null || glass.activeTrackIndex < 0) {
         return;
       }
       e.consume();
-      if (activeTarget == OverlayTarget.FEATURE) {
+      if (glass.activeTarget == OverlayTarget.FEATURE) {
         FeatureTrackViewportRegistry features =
             ServiceRegistry.getInstance().getFeatureTrackViewportRegistry();
         features.handleTrackIconAction(
-            hit.id(), activeTrackIndex, e.getScreenX(), e.getScreenY());
+            hit.id(), glass.activeTrackIndex, e.getScreenX(), e.getScreenY());
       } else {
         SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
         registry.handleTrackIconAction(
-            hit.id(), activeTrackIndex, e.getScreenX(), e.getScreenY());
+            hit.id(), glass.activeTrackIndex, e.getScreenX(), e.getScreenY());
       }
       refreshGlassOverlay();
     });
@@ -207,7 +258,7 @@ public final class SampleTrackControls {
   }
 
   public static void refreshGlassOverlay() {
-    if (!installed || overlayCanvas == null) {
+    if (glass == null) {
       return;
     }
     SampleRegistry samples = ServiceRegistry.getInstance().getSampleRegistry();
@@ -223,9 +274,9 @@ public final class SampleTrackControls {
 
     if (sampleWantsOverlay) {
       cancelHideDelay();
-      activeTarget = OverlayTarget.SAMPLE;
-      activeTrackIndex = sampleHover;
-      showGlassOverlayForSample(activeTrackIndex);
+      glass.activeTarget = OverlayTarget.SAMPLE;
+      glass.activeTrackIndex = sampleHover;
+      showGlassOverlayForSample(glass.activeTrackIndex);
       return;
     }
 
@@ -238,63 +289,54 @@ public final class SampleTrackControls {
 
     if (featureWantsOverlay) {
       cancelHideDelay();
-      activeTarget = OverlayTarget.FEATURE;
-      activeTrackIndex = featureHover;
-      showGlassOverlayForFeature(activeTrackIndex);
+      glass.activeTarget = OverlayTarget.FEATURE;
+      glass.activeTrackIndex = featureHover;
+      showGlassOverlayForFeature(glass.activeTrackIndex);
       return;
     }
 
-    if (pointerOverOverlay && activeTrackIndex >= 0) {
-      if (activeTarget == OverlayTarget.FEATURE
-          && activeTrackIndex < features.getFeatureTracks().size()
+    if (glass.pointerOverOverlay && glass.activeTrackIndex >= 0) {
+      if (glass.activeTarget == OverlayTarget.FEATURE
+          && glass.activeTrackIndex < features.getFeatureTracks().size()
           && !fitsInSidebar(features.getTrackRowHeightPixels())) {
         cancelHideDelay();
-        showGlassOverlayForFeature(activeTrackIndex);
+        showGlassOverlayForFeature(glass.activeTrackIndex);
         return;
       }
-      if (activeTarget == OverlayTarget.SAMPLE
-          && activeTrackIndex < samples.getSampleTracks().size()
+      if (glass.activeTarget == OverlayTarget.SAMPLE
+          && glass.activeTrackIndex < samples.getSampleTracks().size()
           && !fitsInSidebar(sampleH)) {
         cancelHideDelay();
-        showGlassOverlayForSample(activeTrackIndex);
+        showGlassOverlayForSample(glass.activeTrackIndex);
         return;
       }
     }
 
-    if (overlayCanvas.isVisible()) {
+    if (glass.overlayCanvas.isVisible()) {
       scheduleHideIfNeeded();
     }
   }
 
   private static void scheduleHideIfNeeded() {
-    if (pointerOverOverlay) {
+    if (glass == null || glass.pointerOverOverlay) {
       return;
     }
-    if (hideDelay != null) {
-      hideDelay.playFromStart();
+    if (glass.hideDelay != null) {
+      glass.hideDelay.playFromStart();
     } else {
       hideGlassOverlay();
     }
   }
 
   private static void cancelHideDelay() {
-    if (hideDelay != null) {
-      hideDelay.stop();
+    if (glass != null && glass.hideDelay != null) {
+      glass.hideDelay.stop();
     }
   }
 
   private static void hideGlassOverlay() {
-    activeTrackIndex = -1;
-    activeTarget = OverlayTarget.SAMPLE;
-    hoveredOverlayId = null;
-    overlayHits.clear();
-    pointerOverOverlay = false;
-    if (overlayCanvas != null) {
-      overlayCanvas.setVisible(false);
-      overlayCanvas.setWidth(0);
-      overlayCanvas.setHeight(0);
-      GraphicsContext gc = overlayCanvas.getGraphicsContext2D();
-      gc.clearRect(0, 0, overlayCanvas.getWidth(), overlayCanvas.getHeight());
+    if (glass != null) {
+      glass.hide();
     }
   }
 
@@ -358,7 +400,8 @@ public final class SampleTrackControls {
       boolean showReload,
       boolean showPlayStop) {
     StackPane host = ZoomController.getGlassHost();
-    if (body == null || host == null || body.getScene() == null || host.getScene() == null) {
+    if (glass == null || body == null || host == null
+        || body.getScene() == null || host.getScene() == null) {
       hideGlassOverlay();
       return;
     }
@@ -387,6 +430,7 @@ public final class SampleTrackControls {
     Point2D sceneOrigin = body.localToScene(leftX - OVERLAY_PAD, topY - OVERLAY_PAD);
     Point2D hostOrigin = host.sceneToLocal(sceneOrigin);
 
+    Canvas overlayCanvas = glass.overlayCanvas;
     overlayCanvas.setLayoutX(hostOrigin.getX());
     overlayCanvas.setLayoutY(hostOrigin.getY());
     overlayCanvas.setWidth(canvasW);
@@ -397,27 +441,27 @@ public final class SampleTrackControls {
   }
 
   private static void paintOverlayCanvas() {
-    if (overlayCanvas == null || !overlayCanvas.isVisible() || activeTrackIndex < 0) {
+    if (glass == null || !glass.overlayCanvas.isVisible() || glass.activeTrackIndex < 0) {
       return;
     }
     boolean showReload = false;
     boolean showPlayStop = false;
-    if (overlayCanvas.getUserData() instanceof boolean[] flags && flags.length >= 2) {
+    if (glass.overlayCanvas.getUserData() instanceof boolean[] flags && flags.length >= 2) {
       showReload = flags[0];
       showPlayStop = flags[1];
     }
     boolean visible = true;
-    if (activeTarget == OverlayTarget.FEATURE) {
+    if (glass.activeTarget == OverlayTarget.FEATURE) {
       FeatureTrackViewportRegistry features =
           ServiceRegistry.getInstance().getFeatureTrackViewportRegistry();
-      Track track = features.getFeatureTrackAtBackingIndex(activeTrackIndex);
+      Track track = features.getFeatureTrackAtBackingIndex(glass.activeTrackIndex);
       visible = track != null && track.isVisible() && !track.isAggregateDisabled();
       showPlayStop = track instanceof org.baseplayer.features.BedTrack bed
           && bed.getVariantAnnotationMode().filtersVisibility();
     } else {
       SampleRegistry samples = ServiceRegistry.getInstance().getSampleRegistry();
-      if (activeTrackIndex < samples.getSampleTracks().size()) {
-        SampleTrack track = samples.getSampleTracks().get(activeTrackIndex);
+      if (glass.activeTrackIndex < samples.getSampleTracks().size()) {
+        SampleTrack track = samples.getSampleTracks().get(glass.activeTrackIndex);
         visible = track.isVisible();
         showReload = track.getSamples().stream().anyMatch(Sample::isSuspended);
       }
@@ -428,23 +472,10 @@ public final class SampleTrackControls {
 
   private static void paintOverlayCanvas(
       boolean trackVisible, boolean showReload, boolean showPlayStop) {
-    if (overlayCanvas == null || !overlayCanvas.isVisible()) {
+    if (glass == null || !glass.overlayCanvas.isVisible()) {
       return;
     }
-    GraphicsContext gc = overlayCanvas.getGraphicsContext2D();
-    gc.clearRect(0, 0, overlayCanvas.getWidth(), overlayCanvas.getHeight());
-    overlayHits.clear();
-    overlayHits.addAll(drawOverlay(
-        gc,
-        OVERLAY_PAD,
-        OVERLAY_PAD,
-        trackVisible,
-        showReload,
-        showPlayStop,
-        org.baseplayer.features.BedVariantAnnotation.isFilterRunning(),
-        org.baseplayer.features.BedVariantAnnotation.isFilterBusy(),
-        org.baseplayer.features.BedVariantAnnotation.busyAngleDeg(),
-        hoveredOverlayId));
+    glass.requestPaint(trackVisible, showReload, showPlayStop);
   }
 
   private static TrackBodyCanvas resolveSampleBodyCanvas() {

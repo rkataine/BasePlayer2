@@ -1,7 +1,6 @@
 package org.baseplayer.services;
 
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.baseplayer.components.sidebars.FeatureTrackColumnSidebar;
 import org.baseplayer.components.sidebars.SampleTrackColumnSidebar;
@@ -9,7 +8,6 @@ import org.baseplayer.draw.DrawStack;
 import org.baseplayer.draw.GenomicCanvas;
 import org.baseplayer.utils.BaseUtils;
 
-import javafx.application.Platform;
 import javafx.beans.property.IntegerProperty;
 import javafx.scene.control.SplitPane;
 
@@ -39,22 +37,13 @@ public class EventCoordinator {
   /**
    * Setup draw update listener that triggers redraws across all components.
    *
-   * <p>The {@code GenomicCanvas.update} property is toggled from many call sites
-   * (mouse handlers, fetch completion callbacks, zoom animation, etc.), often
-   * several times per frame. To avoid running the full multi-canvas redraw
-   * pipeline multiple times per JavaFX pulse, redraws are coalesced via a
-   * {@link Platform#runLater} latch — every toggle during the same pulse
-   * collapses into a single redraw at the end of the pulse.
+   * <p>Each {@code draw()} is a {@link org.baseplayer.draw.PaintScheduler} request,
+   * so toggles of {@link GenomicCanvas#update} only enqueue paints — nested GC
+   * writes cannot happen.
    */
   public void setupDrawUpdateListener(IntegerProperty memoryUsage) {
-    final AtomicBoolean redrawPending = new AtomicBoolean(false);
     GenomicCanvas.update.addListener((observable, oldValue, newValue) -> {
-      if (redrawPending.compareAndSet(false, true)) {
-        Platform.runLater(() -> {
-          redrawPending.set(false);
-          redrawAll(memoryUsage);
-        });
-      }
+      redrawAll(memoryUsage);
     });
   }
 

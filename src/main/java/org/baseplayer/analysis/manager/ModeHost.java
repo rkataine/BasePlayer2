@@ -4,12 +4,12 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+
+import org.baseplayer.util.EventGate;
 
 import org.baseplayer.analysis.AllChromAction;
 import org.baseplayer.analysis.AnalysisMode;
-import org.baseplayer.analysis.signal.SignalDataset;
 import org.baseplayer.analysis.signal.SignalDatasetRegistry;
 import org.baseplayer.analysis.ui.MutationEnrichmentPanel;
 import org.baseplayer.analysis.ui.MutationPatternHost;
@@ -62,7 +62,7 @@ public final class ModeHost {
 
     /** Shell behaviour ModeHost triggers but does not own. */
     public record Callbacks(
-            BooleanSupplier suppressFilterEvents,
+            EventGate filterEvents,
             Runnable scheduleFilterUpdate,
             Runnable scheduleImmediateFilterApply,
             Runnable scheduleSignalComparison,
@@ -78,7 +78,7 @@ public final class ModeHost {
     /** Group comparison tool tab + results tab + panel for one Point/SV mode. */
     public record GroupComparison(MutationEnrichmentPanel panel, Tab toolTab, Tab resultsTab) {}
 
-    /** One Analysis outer tab per registered {@link SignalDataset}. */
+    /** One Analysis outer tab per registered {@link org.baseplayer.analysis.signal.SignalDataset}. */
     public static final class SignalModeBundle {
         public final String datasetId;
         public final Tab modeTab;
@@ -324,7 +324,7 @@ public final class ModeHost {
             svComp.getValue(),
             cb.scheduleFilterUpdate(),
             cb.scheduleImmediateFilterApply(),
-            cb.suppressFilterEvents());
+            cb.filterEvents()::isSuppressed);
         SampleComparisonPanel.wireApplyButton(svComp.getKey(), cb.scheduleImmediateFilterApply());
         SampleComparisonPanel.wireCalculateLohButton(svComp.getKey(), cb.calculateLoh());
         svWorkspace.setComparison(svSampleComparisonPanel);
@@ -394,7 +394,7 @@ public final class ModeHost {
             svNodes,
             cb.scheduleFilterUpdate(),
             cb.scheduleImmediateFilterApply(),
-            cb.suppressFilterEvents(),
+            cb.filterEvents(),
             VariantTypeVisuals.VariantClass.STRUCTURAL);
         if (svWorkspace != null) {
             svWorkspace.setFilters(svFiltersPanel);

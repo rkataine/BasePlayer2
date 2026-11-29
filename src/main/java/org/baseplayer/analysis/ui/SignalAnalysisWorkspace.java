@@ -689,7 +689,7 @@ public final class SignalAnalysisWorkspace {
       String text = spinner.getEditor().getText();
       T converted = spinner.getValueFactory().getConverter().fromString(text);
       spinner.getValueFactory().setValue(converted);
-    } catch (RuntimeException ignored) {
+    } catch (RuntimeException _) {
       // keep previous value
     }
   }
@@ -1335,13 +1335,13 @@ public final class SignalAnalysisWorkspace {
     // AppDialog must fully dismiss before a native FileChooser. Raise the same
     // Stage that will own the chooser (Analysis) — never MainApp, or the save
     // dialog stacks behind MainApp on Linux/GTK.
-    SignalPatternHeatmap.raiseWindow(owner != null ? owner : MainApp.stage);
+    org.baseplayer.ui.WindowSuspender.raiseWindow(owner != null ? owner : MainApp.stage);
     Platform.runLater(() -> {
       Path target = chooseExportTarget(owner, selected);
       if (target == null) {
         return;
       }
-      SignalPatternHeatmap.raiseWindow(owner != null ? owner : MainApp.stage);
+      org.baseplayer.ui.WindowSuspender.raiseWindow(owner != null ? owner : MainApp.stage);
       Platform.runLater(() -> startExportTask(selected, target, owner));
     });
   }
@@ -1352,18 +1352,16 @@ public final class SignalAnalysisWorkspace {
       lastDir = UserPreferences.getLastDirectory("XLSX");
     }
     Window chooserOwner = owner != null ? owner : MainApp.stage;
-    // Keep heatmaps suppressed (kind picker already hid them) and raise owner so
-    // the native dialog parents to the frontmost BasePlayer window.
-    SignalPatternHeatmap.prepareForNativeDialog();
-    SignalPatternHeatmap.raiseWindow(chooserOwner);
-    try {
+    org.baseplayer.ui.WindowSuspender.raiseWindow(chooserOwner);
+    try (org.baseplayer.ui.WindowSuspender _ =
+        org.baseplayer.ui.WindowSuspender.suspend(chooserOwner)) {
       if (kinds.size() > 1) {
         DirectoryChooser chooser = new DirectoryChooser();
         chooser.setTitle("Export analysis files to folder");
         if (lastDir != null) {
           try {
             chooser.setInitialDirectory(lastDir);
-          } catch (IllegalArgumentException ignored) {
+          } catch (IllegalArgumentException ignoredDir) {
             // Directory unavailable.
           }
         }
@@ -1383,7 +1381,7 @@ public final class SignalAnalysisWorkspace {
       if (lastDir != null) {
         try {
           chooser.setInitialDirectory(lastDir);
-        } catch (IllegalArgumentException ignored) {
+        } catch (IllegalArgumentException ignoredDir) {
           // Directory unavailable.
         }
       }
@@ -1394,8 +1392,6 @@ public final class SignalAnalysisWorkspace {
       Path path = AnalysisExportService.ensureExtension(chosen.toPath(), kind);
       UserPreferences.setLastDirectory("ANALYSIS_EXPORT", path.toFile());
       return path;
-    } finally {
-      SignalPatternHeatmap.restoreAfterNativeDialog(chooserOwner);
     }
   }
 
@@ -1917,7 +1913,7 @@ public final class SignalAnalysisWorkspace {
           return new ArrayList<>(drawStack.chromosomeDropdown.getItems());
         }
       }
-    } catch (RuntimeException ignored) {
+    } catch (RuntimeException _) {
       // headless / early startup
     }
     return List.of();

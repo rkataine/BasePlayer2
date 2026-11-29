@@ -184,7 +184,6 @@ public class TrackBodyCanvas extends GenomicCanvas {
   // Read-name highlight propagated from another stack when a cross-stack connector is active.
   private String externalLinkedReadName = null;
   private TrackBodyCanvas externalLinkedOwner = null;
-  private boolean drawingReadHighlight = false;
   // Last target stack this canvas linked to (used to clear propagated highlight when link ends).
   private TrackBodyCanvas lastCrossStackTargetCanvas = null;
   private double lastMouseX = -1, lastMouseY = -1;
@@ -274,7 +273,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
             && externalLinkedReadName == null && lastCoverageHoverKey == -1L) {
           return;
         }
-        Platform.runLater(this::drawReadHighlight);
+        requestReactive();
       });
     } else {
       setupFeatureContextMenu();
@@ -377,10 +376,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
   private void finishTrackDraw() {
     if (isFeatureBody()) {
       if (lastMouseX >= 0) {
-        updateFeatureHover(lastMouseX, lastMouseY);
-      } else if (!isReactiveOverlayReserved() && hoveredFeatureBar != null) {
-        clearReactive();
-        drawFeatureBarHoverHighlight();
+        updateFeatureHoverState(lastMouseX, lastMouseY);
       }
       return;
     }
@@ -392,9 +388,6 @@ public class TrackBodyCanvas extends GenomicCanvas {
       hoveredRead = null;
       hoveredVariant = null;
       lastCoverageHoverKey = -1L;
-      if (!isReactiveOverlayReserved()) {
-        clearReactive();
-      }
       return;
     }
     if (lastMouseX >= 0) {
@@ -414,15 +407,6 @@ public class TrackBodyCanvas extends GenomicCanvas {
             : findVariantHit(lastMouseX, lastMouseY);
       }
     }
-    if (!isReactiveOverlayReserved()) {
-      clearReactive();
-      if (isScrollbarOverrideActive()
-          || hoveredRead != null || selectedRead != null || externalLinkedReadName != null
-          || hoveredVariant != null
-          || hasCoverageHoverTarget(lastMouseX, lastMouseY)) {
-        drawReadHighlight();
-      }
-    }
   }
 
   @Override
@@ -439,11 +423,14 @@ public class TrackBodyCanvas extends GenomicCanvas {
     if (!isSampleBody()) {
       return;
     }
+    if (isBeyondCoverageZoom()) {
+      return;
+    }
     if (isScrollbarOverrideActive()
         || hoveredRead != null || selectedRead != null || externalLinkedReadName != null
         || hoveredVariant != null
         || hasCoverageHoverTarget(lastMouseX, lastMouseY)) {
-      drawReadHighlight();
+      paintReadHighlightOverlays();
     }
   }
 
@@ -633,7 +620,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
           hoveredVariant = null;
           lastCoverageHoverKey = -1L;
           reactiveCanvas.setCursor(Cursor.DEFAULT);
-          drawReadHighlight();
+          requestReactive();
         }
         updateHoverSampleFromY(lastMouseY);
         return;
@@ -647,7 +634,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
         hoveredVariant = null;
         lastCoverageHoverKey = -1L;
         if (cleared) {
-          drawReadHighlight();
+          requestReactive();
         }
         if (scrollbarHoverChanged) {
           update.set(!update.get());
@@ -683,7 +670,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
       lastCoverageHoverKey = coverageKey;
 
       if (readChanged || variantChanged || coverageChanged || alongReadTooltip) {
-        drawReadHighlight();
+        requestReactive();
       }
     });
 
@@ -722,7 +709,6 @@ public class TrackBodyCanvas extends GenomicCanvas {
                 popupX, popupY,
                 (mateChr, matePos) -> Platform.runLater(() -> MainController.addStackAtPosition(mateChr, matePos)));
             draw();
-            drawReadHighlight();
           }
         } else {
           selectedRead = null;
@@ -749,7 +735,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
         hoveredVariant = null;
         lastCoverageHoverKey = -1L;
         reactiveCanvas.setCursor(Cursor.DEFAULT);
-        drawReadHighlight(); // keeps selectedRead highlighted if popup is still open
+        requestReactive(); // keeps selectedRead highlighted if popup is still open
       }
       // Clear sidebar highlighting when mouse leaves the sample tracks
       if (sampleRegistry.hoverSampleProperty().get() != -1) {
@@ -927,10 +913,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
     double coverageFractionH = Math.max(MIN_COVERAGE_HEIGHT,
         Math.min(MAX_COVERAGE_HEIGHT, rowHeight * Settings.get().getCoverageFraction()));
     boolean sampleListScrolling = sampleRegistry.isSampleListScrolling();
-    boolean allowFetch = !(drawStack.nav.navigating
-        || drawStack.nav.animationRunning
-        || drawStack.nav.lineZoomerActive
-        || sampleListScrolling);
+    boolean allowFetch = drawStack.nav.mayFetch() && !sampleListScrolling;
     try {
       for (Sample sample : track.getSamples()) {
         if (sample.visible && sample.getDataType() == Sample.DataType.BAM) {
@@ -1869,11 +1852,8 @@ public class TrackBodyCanvas extends GenomicCanvas {
     return null;
   }
 
-  private void drawReadHighlight() {
-    if (drawingReadHighlight) return;
-    drawingReadHighlight = true;
-    try {
-    clearReactive();
+  /** Reactive-layer read/coverage/variant overlays — only called from {@link #restoreReactiveOverlays()}. */
+  private void paintReadHighlightOverlays() {
     if (hoveredVariant != null) {
       drawVariantHoverHighlight(hoveredVariant);
     }
@@ -2060,9 +2040,6 @@ public class TrackBodyCanvas extends GenomicCanvas {
 
     if (coverageHover != null) {
       drawCoverageHover(coverageHover, lastMouseX, lastMouseY);
-    }
-    } finally {
-      drawingReadHighlight = false;
     }
   }
 
@@ -3227,7 +3204,9 @@ public class TrackBodyCanvas extends GenomicCanvas {
       }
       lastMouseX = e.getX();
       lastMouseY = e.getY();
-      updateFeatureHover(lastMouseX, lastMouseY);
+      if (updateFeatureHoverState(lastMouseX, lastMouseY)) {
+        requestReactive();
+      }
     });
 
     reactive.setOnMouseExited(e -> {
@@ -3237,9 +3216,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
         hoveredFeatureBar = null;
         hoveredFeatureSlotIndex = -1;
         reactive.setCursor(Cursor.DEFAULT);
-        if (!isReactiveOverlayReserved()) {
-          clearReactive();
-        }
+        requestReactive();
       }
     });
 
@@ -3274,7 +3251,8 @@ public class TrackBodyCanvas extends GenomicCanvas {
     });
   }
 
-  private void updateFeatureHover(double mouseX, double mouseY) {
+  /** Updates feature hover state; returns true when the reactive layer should refresh. */
+  private boolean updateFeatureHoverState(double mouseX, double mouseY) {
     TrackViewportRegistry.VisibleTrackSlot slot = getVisibleSlotAtY(mouseY);
     FeatureBarHover hit = null;
     double rowTopY = 0;
@@ -3322,12 +3300,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
     hoveredFeatureSlotIndex = slotIndex;
     hoveredFeatureRowTopY = rowTopY;
     getReactiveCanvas().setCursor(hit != null ? Cursor.HAND : Cursor.DEFAULT);
-    if (changed && !isReactiveOverlayReserved()) {
-      clearReactive();
-      if (hit != null) {
-        drawFeatureBarHoverHighlight();
-      }
-    }
+    return changed;
   }
 
   private static boolean featureBarHoversEqual(FeatureBarHover a, FeatureBarHover b) {

@@ -9,7 +9,6 @@ import org.baseplayer.MainApp;
 import org.baseplayer.components.SomaticSampleDialogs;
 import org.baseplayer.project.ProjectSessionState;
 import org.baseplayer.project.ProjectSessionState.SomaticSampleMode;
-import org.baseplayer.services.LoadingManager;
 
 import javafx.application.Platform;
 
@@ -207,16 +206,13 @@ public final class SomaticSampleResolver {
   }
 
   /**
-   * Loading UI is a {@code Popup} that can stack above modal stages; hide it for
-   * the duration of the somatic dialog so the user can interact.
+   * Loading UI can stack above modal stages; suspend registered windows for the
+   * duration of the somatic dialog so the user can interact.
    */
   private static <T> T runWithLoadingPopupSuppressed(Supplier<T> action) {
-    LoadingManager loading = LoadingManager.get();
-    loading.beginModalSuppress();
-    try {
+    try (org.baseplayer.ui.WindowSuspender _ =
+        org.baseplayer.ui.WindowSuspender.suspend(org.baseplayer.MainApp.stage)) {
       return action.get();
-    } finally {
-      loading.endModalSuppress();
     }
   }
 }

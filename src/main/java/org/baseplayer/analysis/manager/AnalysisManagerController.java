@@ -187,7 +187,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
                 presentMatchAllRadio, presentMatchAnyRadio, calculateLohButton, pointPatternsHost),
             batch::scheduleFilterUpdate,
             batch::scheduleImmediateFilterApply,
-            () -> ctx.suppressFilterApplyEvents);
+            ctx.filterEvents::isSuppressed);
         pointWorkspace.setComparison(sampleComparisonPanel);
 
         VariantFiltersPanel variantFiltersPanel = new VariantFiltersPanel();
@@ -200,7 +200,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
                 addFilterFieldButton, reloadBanner, reloadBannerLabel, reloadBannerButton),
             batch::scheduleFilterUpdate,
             batch::scheduleImmediateFilterApply,
-            () -> ctx.suppressFilterApplyEvents,
+            ctx.filterEvents,
             VariantTypeVisuals.VariantClass.POINT);
         pointWorkspace.setFilters(variantFiltersPanel);
         modeHost.installStructuralFilters();
@@ -273,7 +273,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
                 pointMainSplitPane, svMainSplitPane, svFiltersHost, resultsTabPane, svResultsTabPane,
                 annotateAllChromosomesButton, svAnnotateAllChromosomesButton, reloadBannerButton),
             new ModeHost.Callbacks(
-                () -> ctx.suppressFilterApplyEvents,
+                ctx.filterEvents,
                 batch::scheduleFilterUpdate,
                 batch::scheduleImmediateFilterApply,
                 batch::scheduleSignalComparisonUpdate,
@@ -581,7 +581,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
     /** Facade: VCF visibility checkbox changed (FX thread). */
     void onSampleVisibilityChanged() {
         ctx.syncSharedSampleRangeBounds();
-        if (!ctx.suppressFilterApplyEvents) {
+        if (!ctx.filterEvents.isSuppressed()) {
             batch.scheduleFilterUpdate();
         }
     }
@@ -593,7 +593,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
         ctx.sourceVariants = null;
         ctx.lastSeenVariantsRevision = -1;
         loadData();
-        if (!ctx.suppressFilterApplyEvents) {
+        if (!ctx.filterEvents.isSuppressed()) {
             batch.scheduleFilterUpdate();
         }
     }

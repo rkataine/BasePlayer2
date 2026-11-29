@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import org.baseplayer.util.EventGate;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -451,9 +452,8 @@ public class VariantFiltersPanel {
     private Nodes nodes;
     private Runnable onDebouncedChange;
     private Runnable onImmediateChange;
-    private BooleanSupplier isSuppressing;
-
-    private boolean localSuppress;
+    private EventGate sharedEvents = new EventGate();
+    private final EventGate localEvents = new EventGate();
     private final Map<VcfVariantType, ColoredToggle> variantTypeCheckBoxes = new HashMap<>();
     private final Map<EffectCategory, ColoredToggle> effectCategoryCheckBoxes = new LinkedHashMap<>();
     private final List<ThresholdFilter> thresholdFilters = new ArrayList<>();
@@ -472,21 +472,21 @@ public class VariantFiltersPanel {
             Nodes nodes,
             Runnable onDebouncedChange,
             Runnable onImmediateChange,
-            BooleanSupplier isSuppressing) {
-        install(nodes, onDebouncedChange, onImmediateChange, isSuppressing, null);
+            EventGate sharedEvents) {
+        install(nodes, onDebouncedChange, onImmediateChange, sharedEvents, null);
     }
 
     public void install(
             Nodes nodes,
             Runnable onDebouncedChange,
             Runnable onImmediateChange,
-            BooleanSupplier isSuppressing,
+            EventGate sharedEvents,
             VariantTypeVisuals.VariantClass variantClass) {
         this.nodes = nodes;
         this.variantClass = variantClass;
         this.onDebouncedChange = onDebouncedChange != null ? onDebouncedChange : () -> {};
         this.onImmediateChange = onImmediateChange != null ? onImmediateChange : () -> {};
-        this.isSuppressing = isSuppressing != null ? isSuppressing : () -> false;
+        this.sharedEvents = sharedEvents != null ? sharedEvents : new EventGate();
 
         if (nodes.cancerOnlyCheckBox() != null) {
             // Match gene-sidebar COSMIC swatch (#d16624).
@@ -707,10 +707,10 @@ public class VariantFiltersPanel {
 
         try {
             filter.setMinQuality(Double.parseDouble(nodes.qualityField().getText().trim()));
-        } catch (NumberFormatException ignored) {}
+        } catch (NumberFormatException _) {}
         try {
             filter.setMinDepth(Integer.parseInt(nodes.coverageField().getText().trim()));
-        } catch (NumberFormatException ignored) {}
+        } catch (NumberFormatException _) {}
         filter.setMinAlleleFraction(nodes.alleleFreqRangeSlider().getLowValue());
         filter.setMaxAlleleFraction(nodes.alleleFreqRangeSlider().getHighValue());
 
@@ -720,7 +720,7 @@ public class VariantFiltersPanel {
             try {
                 String text = nodes.minSvLengthField().getText().trim();
                 filter.setMinSvLengthBp(text.isEmpty() ? 0 : Long.parseLong(text));
-            } catch (NumberFormatException ignored) {
+            } catch (NumberFormatException _) {
                 filter.setMinSvLengthBp(0);
             }
         }
@@ -728,7 +728,7 @@ public class VariantFiltersPanel {
             try {
                 String text = nodes.maxSvLengthField().getText().trim();
                 filter.setMaxSvLengthBp(text.isEmpty() ? Long.MAX_VALUE : Long.parseLong(text));
-            } catch (NumberFormatException ignored) {
+            } catch (NumberFormatException _) {
                 filter.setMaxSvLengthBp(Long.MAX_VALUE);
             }
         }
@@ -850,9 +850,7 @@ public class VariantFiltersPanel {
             return;
         }
 
-        boolean previousLocalSuppress = localSuppress;
-        localSuppress = true;
-        try {
+        try (EventGate _ = localEvents.suppress()) {
             Map<VcfVariantType, Boolean> previousSelection = new HashMap<>();
             for (Map.Entry<VcfVariantType, ColoredToggle> entry : variantTypeCheckBoxes.entrySet()) {
                 previousSelection.put(entry.getKey(), entry.getValue().isSelected());
@@ -909,8 +907,6 @@ public class VariantFiltersPanel {
             }
 
             updateSelectAllTypesState();
-        } finally {
-            localSuppress = previousLocalSuppress;
         }
     }
 
@@ -921,9 +917,7 @@ public class VariantFiltersPanel {
             return;
         }
 
-        boolean previousLocalSuppress = localSuppress;
-        localSuppress = true;
-        try {
+        try (EventGate _ = localEvents.suppress()) {
             Map<EffectCategory, Boolean> previousSelection = new HashMap<>();
             for (Map.Entry<EffectCategory, ColoredToggle> entry : effectCategoryCheckBoxes.entrySet()) {
                 previousSelection.put(entry.getKey(), entry.getValue().isSelected());
@@ -979,8 +973,6 @@ public class VariantFiltersPanel {
             }
 
             updateSelectAllEffectsState();
-        } finally {
-            localSuppress = previousLocalSuppress;
         }
     }
 
@@ -1810,29 +1802,29 @@ public class VariantFiltersPanel {
         field.textProperty().addListener((obs, oldVal, newVal) -> {
             try {
                 slider.setValue(Double.parseDouble(newVal));
-            } catch (NumberFormatException ignored) {}
+            } catch (NumberFormatException _) {}
         });
     }
 
     private void setupAutoFilterListeners() {
         nodes.selectAllTypesCheckBox().setOnAction(e -> {
             boolean selectAll = nodes.selectAllTypesCheckBox().isSelected();
-            localSuppress = true;
-            for (ColoredToggle cb : new HashSet<>(variantTypeCheckBoxes.values())) {
-                cb.setSelected(selectAll);
+            try (EventGate _ = localEvents.suppress()) {
+                for (ColoredToggle cb : new HashSet<>(variantTypeCheckBoxes.values())) {
+                    cb.setSelected(selectAll);
+                }
             }
-            localSuppress = false;
             refreshReloadBannerFromFilters();
             scheduleImmediateChange();
         });
 
         nodes.selectAllEffectsCheckBox().setOnAction(e -> {
             boolean selectAll = nodes.selectAllEffectsCheckBox().isSelected();
-            localSuppress = true;
-            for (ColoredToggle cb : effectCategoryCheckBoxes.values()) {
-                cb.setSelected(selectAll);
+            try (EventGate _ = localEvents.suppress()) {
+                for (ColoredToggle cb : effectCategoryCheckBoxes.values()) {
+                    cb.setSelected(selectAll);
+                }
             }
-            localSuppress = false;
             refreshReloadBannerFromFilters();
             scheduleImmediateChange();
         });
@@ -1864,9 +1856,7 @@ public class VariantFiltersPanel {
         if (nodes == null || nodes.selectAllEffectsCheckBox() == null) {
             return;
         }
-        boolean previousLocalSuppress = localSuppress;
-        localSuppress = true;
-        try {
+        try (EventGate _ = localEvents.suppress()) {
             boolean allSelected = !effectCategoryCheckBoxes.isEmpty();
             for (ColoredToggle cb : effectCategoryCheckBoxes.values()) {
                 if (!cb.isSelected()) {
@@ -1875,15 +1865,11 @@ public class VariantFiltersPanel {
                 }
             }
             nodes.selectAllEffectsCheckBox().setSelected(allSelected);
-        } finally {
-            localSuppress = previousLocalSuppress;
         }
     }
 
     private void updateSelectAllTypesState() {
-        boolean previousLocalSuppress = localSuppress;
-        localSuppress = true;
-        try {
+        try (EventGate _ = localEvents.suppress()) {
             boolean allSelected = true;
             for (ColoredToggle cb : variantTypeCheckBoxes.values()) {
                 if (!cb.isSelected()) {
@@ -1892,8 +1878,6 @@ public class VariantFiltersPanel {
                 }
             }
             nodes.selectAllTypesCheckBox().setSelected(allSelected);
-        } finally {
-            localSuppress = previousLocalSuppress;
         }
     }
 
@@ -1912,7 +1896,7 @@ public class VariantFiltersPanel {
     }
 
     private boolean shouldIgnoreChange() {
-        return localSuppress || isSuppressing.getAsBoolean();
+        return localEvents.isSuppressed() || sharedEvents.isSuppressed();
     }
 
     private static Set<VcfVariantType> collectPresentVariantTypes(

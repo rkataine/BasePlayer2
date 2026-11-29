@@ -33,7 +33,6 @@ import javafx.geometry.Pos;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
 import javafx.scene.canvas.Canvas;
-import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.control.SplitPane;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.AnchorPane;
@@ -90,12 +89,8 @@ public class MainController {
   /** Fallback height for the feature filter strip before it has a real layout height. */
   private static final double FEATURE_FILTER_STRIP_ESTIMATE_PX = 36;
 
-  // Shared glasspane over the alignment split area for cross-stack connector arcs.
-  private Canvas crossStackOverlayCanvas;
-  private GraphicsContext crossStackOverlayGc;
-  private static Canvas sharedCrossStackOverlayCanvas;
-  private static GraphicsContext sharedCrossStackOverlayGc;
-  private static Object crossStackOverlayOwner;
+  /** Owned overlay for cross-stack connector arcs. */
+  private static org.baseplayer.draw.OverlayLayer mateArcLayer;
 
   public MainController() {
     // Initialize services from registry
@@ -263,42 +258,20 @@ public class MainController {
 
   private void setupCrossStackOverlay() {
     if (alignmentOverlayPane == null) return;
-
-    crossStackOverlayCanvas = new Canvas();
-    crossStackOverlayCanvas.setManaged(false);
-    crossStackOverlayCanvas.setMouseTransparent(true);
-    crossStackOverlayCanvas.widthProperty().bind(alignmentOverlayPane.widthProperty());
-    crossStackOverlayCanvas.heightProperty().bind(alignmentOverlayPane.heightProperty());
-    crossStackOverlayGc = crossStackOverlayCanvas.getGraphicsContext2D();
-
-    alignmentOverlayPane.getChildren().add(crossStackOverlayCanvas);
-
-    sharedCrossStackOverlayCanvas = crossStackOverlayCanvas;
-    sharedCrossStackOverlayGc = crossStackOverlayGc;
-    crossStackOverlayOwner = null;
-
-    alignmentOverlayPane.widthProperty().addListener((obs, o, n) -> clearCrossStackOverlay());
-    alignmentOverlayPane.heightProperty().addListener((obs, o, n) -> clearCrossStackOverlay());
-  }
-
-  private static void clearCrossStackOverlay() {
-    if (sharedCrossStackOverlayCanvas == null || sharedCrossStackOverlayGc == null) return;
-    sharedCrossStackOverlayGc.clearRect(0, 0,
-        sharedCrossStackOverlayCanvas.getWidth(),
-        sharedCrossStackOverlayCanvas.getHeight());
+    mateArcLayer = new org.baseplayer.draw.OverlayLayer(alignmentOverlayPane, true);
   }
 
   public static void releaseCrossStackMateArc(Object owner) {
-    if (owner != null && owner == crossStackOverlayOwner) {
-      crossStackOverlayOwner = null;
-      clearCrossStackOverlay();
+    if (mateArcLayer != null) {
+      mateArcLayer.release(owner);
     }
   }
 
-  /** Force-clear any cross-stack connector regardless of current owner. */
+  /** Clear any cross-stack connector. */
   public static void clearCrossStackMateArc() {
-    crossStackOverlayOwner = null;
-    clearCrossStackOverlay();
+    if (mateArcLayer != null) {
+      mateArcLayer.clear();
+    }
   }
 
   public static void addLoadRegionButtonToViewport() {
@@ -345,77 +318,70 @@ public class MainController {
                                               Node sourceNode, double sourceX, double sourceY,
                                               Node targetNode, double targetX, double targetY,
                                               Color arcColor) {
-    if (sharedCrossStackOverlayCanvas == null || sharedCrossStackOverlayGc == null) return false;
+    if (mateArcLayer == null) return false;
     if (sourceNode == null || targetNode == null) {
-      if (owner == crossStackOverlayOwner) clearCrossStackMateArc();
+      if (owner == mateArcLayer.getOwner()) clearCrossStackMateArc();
       return false;
     }
 
     Point2D sourceScene = sourceNode.localToScene(sourceX, sourceY);
     Point2D targetScene = targetNode.localToScene(targetX, targetY);
     if (sourceScene == null || targetScene == null) {
-      if (owner == crossStackOverlayOwner) clearCrossStackMateArc();
+      if (owner == mateArcLayer.getOwner()) clearCrossStackMateArc();
       return false;
     }
 
-    Point2D source = sharedCrossStackOverlayCanvas.sceneToLocal(sourceScene);
-    Point2D target = sharedCrossStackOverlayCanvas.sceneToLocal(targetScene);
+    Point2D source = mateArcLayer.sceneToLocal(sourceScene);
+    Point2D target = mateArcLayer.sceneToLocal(targetScene);
     if (source == null || target == null) {
-      if (owner == crossStackOverlayOwner) clearCrossStackMateArc();
+      if (owner == mateArcLayer.getOwner()) clearCrossStackMateArc();
       return false;
     }
     if (!Double.isFinite(source.getX()) || !Double.isFinite(source.getY())
         || !Double.isFinite(target.getX()) || !Double.isFinite(target.getY())) {
-      if (owner == crossStackOverlayOwner) clearCrossStackMateArc();
+      if (owner == mateArcLayer.getOwner()) clearCrossStackMateArc();
       return false;
     }
 
-    if (owner != crossStackOverlayOwner) {
-      crossStackOverlayOwner = owner;
-    }
+    final double x1 = source.getX();
+    final double y1 = source.getY();
+    final double x2 = target.getX();
+    final double y2 = target.getY();
+    final double ctrlX = (x1 + x2) * 0.5;
+    final double archHeight = Math.max(24.0, Math.abs(x2 - x1) * 0.16);
+    final double ctrlY = Math.min(y1, y2) - archHeight;
+    final Color strokeColor = arcColor != null ? arcColor : Color.rgb(255, 180, 80, 0.94);
 
-    // Repaint this frame's connector only; prevents trail artifacts while moving.
-    clearCrossStackOverlay();
+    mateArcLayer.claim(owner, gc -> {
+      gc.setStroke(strokeColor);
+      gc.setLineWidth(1.3);
+      gc.setLineDashes(7, 4);
+      gc.beginPath();
+      gc.moveTo(x1, y1);
+      gc.quadraticCurveTo(ctrlX, ctrlY, x2, y2);
+      gc.stroke();
+      gc.setLineDashes(0);
 
-    GraphicsContext gc = sharedCrossStackOverlayGc;
-    double x1 = source.getX();
-    double y1 = source.getY();
-    double x2 = target.getX();
-    double y2 = target.getY();
-    double ctrlX = (x1 + x2) * 0.5;
-    double archHeight = Math.max(24.0, Math.abs(x2 - x1) * 0.16);
-    double ctrlY = Math.min(y1, y2) - archHeight;
-    Color strokeColor = arcColor != null ? arcColor : Color.rgb(255, 180, 80, 0.94);
-
-    gc.setStroke(strokeColor);
-    gc.setLineWidth(1.3);
-    gc.setLineDashes(7, 4);
-    gc.beginPath();
-    gc.moveTo(x1, y1);
-    gc.quadraticCurveTo(ctrlX, ctrlY, x2, y2);
-    gc.stroke();
-    gc.setLineDashes(0);
-
-    // Arrow head at the target end, aligned to the curve tangent.
-    double tx = x2 - ctrlX;
-    double ty = y2 - ctrlY;
-    double len = Math.hypot(tx, ty);
-    if (len > 0.001) {
-      double ux = tx / len;
-      double uy = ty / len;
-      double arrowLen = 8.0;
-      double wing = 4.5;
-      double bx = x2 - ux * arrowLen;
-      double by = y2 - uy * arrowLen;
-      double px = -uy;
-      double py = ux;
+      double tx = x2 - ctrlX;
+      double ty = y2 - ctrlY;
+      double len = Math.hypot(tx, ty);
+      if (len > 0.001) {
+        double ux = tx / len;
+        double uy = ty / len;
+        double arrowLen = 8.0;
+        double wing = 4.5;
+        double bx = x2 - ux * arrowLen;
+        double by = y2 - uy * arrowLen;
+        double px = -uy;
+        double py = ux;
 
         gc.setFill(strokeColor.deriveColor(0, 1, 1, Math.min(1.0, strokeColor.getOpacity() + 0.02)));
-      gc.fillPolygon(
-          new double[]{x2, bx + px * wing, bx - px * wing},
-          new double[]{y2, by + py * wing, by - py * wing},
-          3);
-    }
+        gc.fillPolygon(
+            new double[]{x2, bx + px * wing, bx - px * wing},
+            new double[]{y2, by + py * wing, by - py * wing},
+            3);
+      }
+    });
     return true;
   }
   

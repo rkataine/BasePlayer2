@@ -54,23 +54,17 @@ public class LoadingPopup {
   private boolean sessionActive;
   private Timeline elapsedTicker;
 
-  /**
-   * While &gt; 0, keep the stage hidden so nested {@link AppDialog}s can receive
-   * input. Pair {@link #beginModalSuppress()} / {@link #endModalSuppress()}.
-   */
-  private int modalSuppressDepth;
-
-  private final ChangeListener<Number> ownerBoundsListener =
-      (obs, was, value) -> {
-        if (sessionActive && modalSuppressDepth == 0) {
-          centerOnOwner();
-        }
-      };
+  private ChangeListener<Number> ownerBoundsListener;
 
   public LoadingPopup() {
     // Independent stage (no initOwner): owned WINDOW_MODAL children steal focus /
     // block minimize on Linux/GTK — same pattern as SampleOrganizationWindow.
     stage = new Stage(StageStyle.UTILITY);
+    ownerBoundsListener = (obs, was, value) -> {
+      if (sessionActive && !org.baseplayer.ui.WindowSuspender.isSuspended(stage)) {
+        centerOnOwner();
+      }
+    };
     stage.initModality(Modality.NONE);
     stage.setResizable(false);
     stage.setTitle("Loading");
@@ -188,6 +182,7 @@ public class LoadingPopup {
     timeEstimateLabel.setText("Elapsed: 0s | ETA: —");
     startTime = System.currentTimeMillis();
     sessionActive = true;
+    org.baseplayer.ui.WindowSuspender.register(stage);
     startElapsedTicker();
     bindOwner(owner);
     syncForegroundVisibility();
@@ -332,7 +327,8 @@ public class LoadingPopup {
     }
     lastProgress = progress;
     updateTimeEstimate(progress);
-    if (sessionActive && !stage.isShowing() && modalSuppressDepth == 0) {
+    if (sessionActive && !stage.isShowing()
+        && !org.baseplayer.ui.WindowSuspender.isSuspended(stage)) {
       syncForegroundVisibility();
     }
   }
@@ -416,7 +412,7 @@ public class LoadingPopup {
   public void hide() {
     if (Platform.isFxApplicationThread()) {
       sessionActive = false;
-      modalSuppressDepth = 0;
+      org.baseplayer.ui.WindowSuspender.unregister(stage);
       stopElapsedTicker();
       unbindOwner();
       ownerHint = null;
@@ -429,41 +425,15 @@ public class LoadingPopup {
   }
 
   /**
-   * Temporarily hide without ending the loading session so a modal dialog can
-   * receive input. Pair with {@link #endModalSuppress()}.
-   * Must be called on the JavaFX thread.
-   */
-  public void beginModalSuppress() {
-    modalSuppressDepth++;
-    if (stage.isShowing()) {
-      stage.hide();
-    }
-  }
-
-  /**
-   * Undo one {@link #beginModalSuppress()}; restores the dialog when nesting
-   * depth returns to zero and a session is still active.
-   * Must be called on the JavaFX thread.
-   */
-  public void endModalSuppress() {
-    if (modalSuppressDepth > 0) {
-      modalSuppressDepth--;
-    }
-    if (modalSuppressDepth == 0 && sessionActive) {
-      syncForegroundVisibility();
-    }
-  }
-
-  /**
    * @return {@code true} if a loading session is in progress
-   *         (may be hidden while suppressed or owner is unavailable)
+   *         (may be hidden while suspended or owner is unavailable)
    */
   public boolean isShowing() {
     return sessionActive;
   }
 
   public void syncForegroundVisibility() {
-    if (!sessionActive || modalSuppressDepth > 0) {
+    if (!sessionActive || org.baseplayer.ui.WindowSuspender.isSuspended(stage)) {
       if (stage.isShowing()) {
         stage.hide();
       }

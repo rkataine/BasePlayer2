@@ -75,25 +75,25 @@ public final class AnalysisExportDialog extends AppDialog {
           "Load signal data or run a group comparison first.");
       return EnumSet.noneOf(AnalysisExportKind.class);
     }
-    // Heatmaps stay on top of JavaFX chrome — hide for the kind picker. On confirm,
-    // leave them hidden so the following native FileChooser is not covered; the
-    // export caller restores them after the save dialog.
-    org.baseplayer.analysis.ui.SignalPatternHeatmap.prepareForNativeDialog();
-    AnalysisExportDialog dialog = new AnalysisExportDialog(owner, available);
-    boolean confirmed = dialog.showAndWaitConfirmed();
-    if (!confirmed) {
-      org.baseplayer.analysis.ui.SignalPatternHeatmap.restoreAfterNativeDialog(owner);
-      return EnumSet.noneOf(AnalysisExportKind.class);
-    }
-    EnumSet<AnalysisExportKind> selected = EnumSet.noneOf(AnalysisExportKind.class);
-    for (Map.Entry<AnalysisExportKind, ColoredToggle> e : dialog.boxes.entrySet()) {
-      ColoredToggle box = e.getValue();
-      if (box != null && !box.isDisable() && box.isSelected()) {
-        selected.add(e.getKey());
+    // Heatmaps stay on top of JavaFX chrome — suspend for the kind picker.
+    // FileChooser call sites suspend again around the native dialog.
+    try (org.baseplayer.ui.WindowSuspender _ =
+        org.baseplayer.ui.WindowSuspender.suspend(owner)) {
+      AnalysisExportDialog dialog = new AnalysisExportDialog(owner, available);
+      boolean confirmed = dialog.showAndWaitConfirmed();
+      if (!confirmed) {
+        return EnumSet.noneOf(AnalysisExportKind.class);
       }
+      EnumSet<AnalysisExportKind> selected = EnumSet.noneOf(AnalysisExportKind.class);
+      for (Map.Entry<AnalysisExportKind, ColoredToggle> e : dialog.boxes.entrySet()) {
+        ColoredToggle box = e.getValue();
+        if (box != null && !box.isDisable() && box.isSelected()) {
+          selected.add(e.getKey());
+        }
+      }
+      dialog.selection = selected;
+      return selected;
     }
-    dialog.selection = selected;
-    return selected;
   }
 
   /** Last confirmed selection (tests / callers that keep the instance). */

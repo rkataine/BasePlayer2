@@ -100,12 +100,8 @@ final class ControlAnnotationOrchestrator {
         if (doc == null || doc.controlFiles == null) {
             return;
         }
-        boolean previous = ctx.suppressFilterApplyEvents;
-        ctx.suppressFilterApplyEvents = true;
-        try {
+        try (org.baseplayer.util.EventGate _ = ctx.filterEvents.suppress()) {
             panel.restoreFromDocument(doc.controlFiles);
-        } finally {
-            ctx.suppressFilterApplyEvents = previous;
         }
     }
 

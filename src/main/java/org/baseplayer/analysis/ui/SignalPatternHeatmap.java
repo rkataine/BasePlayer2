@@ -1,11 +1,9 @@
 package org.baseplayer.analysis.ui;
 
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.baseplayer.MainApp;
 import org.baseplayer.analysis.groupstat.GroupStatResult;
@@ -56,10 +54,6 @@ import javafx.util.Duration;
  * to navigate.
  */
 public final class SignalPatternHeatmap {
-
-  /** Open heatmap stages — lowered before native FileChoosers so dialogs are visible. */
-  private static final CopyOnWriteArrayList<WeakReference<Stage>> OPEN_STAGES =
-      new CopyOnWriteArrayList<>();
 
   private static final int DEFAULT_MAX_ROWS = 200;
   private static final double Z_CLIP = 2.5;
@@ -154,8 +148,8 @@ public final class SignalPatternHeatmap {
         }
       });
     }
-    stage.setOnShown(e -> trackOpen(stage));
-    stage.setOnHidden(e -> untrack(stage));
+    stage.setOnShown(e -> org.baseplayer.ui.WindowSuspender.register(stage));
+    stage.setOnHidden(e -> org.baseplayer.ui.WindowSuspender.unregister(stage));
 
     int featureCount = result.selectedFeatures().size();
     int initialRows = Math.min(DEFAULT_MAX_ROWS, featureCount);
@@ -193,102 +187,9 @@ public final class SignalPatternHeatmap {
     Platform.runLater(this::fitToViewport);
   }
 
-  /**
-   * Temporarily hide every open heatmap so a native FileChooser / AppDialog is
-   * not covered. Pair with {@link #restoreAfterNativeDialog()}.
-   */
-  public static void prepareForNativeDialog() {
-    pruneOpenStages();
-    for (WeakReference<Stage> ref : OPEN_STAGES) {
-      Stage s = ref.get();
-      if (s != null && s.isShowing()) {
-        s.setAlwaysOnTop(false);
-        // Hide (not toBack): toBack still leaves a focused Stage that can block
-        // MainApp MenuBar clicks on Linux after the dialog closes.
-        s.hide();
-        SUPPRESSED_FOR_DIALOG.add(new WeakReference<>(s));
-      }
-    }
-  }
-
-  /** Re-show heatmaps; focus {@link MainApp#stage} when present. */
-  public static void restoreAfterNativeDialog() {
-    restoreAfterNativeDialog(MainApp.stage);
-  }
-
-  /**
-   * Re-show heatmaps hidden by {@link #prepareForNativeDialog()}, then raise
-   * {@code preferFocus} (the FileChooser / dialog owner). Never raise MainApp
-   * over Analysis when Analysis owns the native dialog — that buries the chooser
-   * on Linux/GTK.
-   */
-  public static void restoreAfterNativeDialog(Window preferFocus) {
-    List<WeakReference<Stage>> pending = new ArrayList<>(SUPPRESSED_FOR_DIALOG);
-    SUPPRESSED_FOR_DIALOG.clear();
-    for (WeakReference<Stage> ref : pending) {
-      Stage s = ref.get();
-      if (s != null && !s.isShowing()) {
-        s.show();
-        // Intentionally no toFront — keep preferFocus on top for native dialogs.
-      }
-    }
-    raiseWindow(preferFocus != null ? preferFocus : MainApp.stage);
-  }
-
   /** Bring {@code window} to the front so a native FileChooser stacks above it. */
   public static void raiseWindow(Window window) {
-    if (window instanceof Stage stage && stage.isShowing()) {
-      stage.toFront();
-      stage.requestFocus();
-    } else if (window != null && window.isShowing()) {
-      window.requestFocus();
-    }
-  }
-
-  private static final CopyOnWriteArrayList<WeakReference<Stage>> SUPPRESSED_FOR_DIALOG =
-      new CopyOnWriteArrayList<>();
-
-  private static void trackOpen(Stage stage) {
-    if (stage == null) {
-      return;
-    }
-    pruneOpenStages();
-    for (WeakReference<Stage> ref : OPEN_STAGES) {
-      if (ref.get() == stage) {
-        return;
-      }
-    }
-    OPEN_STAGES.add(new WeakReference<>(stage));
-  }
-
-  private static void untrack(Stage stage) {
-    if (stage == null) {
-      return;
-    }
-    // CopyOnWriteArrayList iterator does not support remove — rebuild.
-    List<WeakReference<Stage>> keep = new ArrayList<>();
-    for (WeakReference<Stage> ref : OPEN_STAGES) {
-      Stage s = ref.get();
-      if (s != null && s != stage) {
-        keep.add(ref);
-      }
-    }
-    OPEN_STAGES.clear();
-    OPEN_STAGES.addAll(keep);
-  }
-
-  private static void pruneOpenStages() {
-    List<WeakReference<Stage>> keep = new ArrayList<>();
-    for (WeakReference<Stage> ref : OPEN_STAGES) {
-      Stage s = ref.get();
-      if (s != null) {
-        keep.add(ref);
-      }
-    }
-    if (keep.size() != OPEN_STAGES.size()) {
-      OPEN_STAGES.clear();
-      OPEN_STAGES.addAll(keep);
-    }
+    org.baseplayer.ui.WindowSuspender.raiseWindow(window);
   }
 
   private void buildUi() {

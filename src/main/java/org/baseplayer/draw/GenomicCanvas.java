@@ -9,7 +9,6 @@ import org.baseplayer.services.ServiceRegistry;
 
 import javafx.animation.AnimationTimer;
 import javafx.animation.PauseTransition;
-import javafx.application.Platform;
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.scene.canvas.Canvas;
@@ -51,7 +50,7 @@ public class GenomicCanvas extends Canvas {
   protected volatile boolean mouseDragged = false;
   public static double zoomFactor = 10;
   public int zoomY = - 1;
-  /** Timer to clear navigating after scroll wheel stops */
+  /** Timer to clear navigating after scroll wheel stops. */
   private PauseTransition scrollIdleTimer;
   
   private double scrollVelocity = 0;
@@ -65,16 +64,9 @@ public class GenomicCanvas extends Canvas {
   /** Reused after mouse release to clear {@link #mouseDragged}. */
   private PauseTransition dragFlagClearTimer;
 
-  /** Coalesce parent-size local redraws for this canvas (not a global update). */
-  private boolean localRedrawPending;
-
-  /**
-   * True while {@link #paintFrame()} runs on this canvas. Re-entrant {@link #draw()}
-   * calls coalesce into one follow-up paint — nested GC writes corrupt NGCanvas's
-   * opcode stream (PrismFont↔Paint ClassCastException).
-   */
-  private boolean paintInProgress;
-  private boolean paintAgain;
+  /** Stable identities for {@link PaintScheduler} coalescing. */
+  private final Runnable paintMainTask = this::paintMain;
+  private final Runnable paintReactiveTask = this::paintReactive;
 
   public GenomicCanvas(Canvas reactiveCanvas, StackPane parent, DrawStack drawStack) {
     this.reactiveCanvas = reactiveCanvas;
@@ -114,7 +106,7 @@ public class GenomicCanvas extends Canvas {
   /**
    * Parent-height change → local redraw only (not {@link #update}).
    * {@link org.baseplayer.genome.gene.draw.ChromosomeCanvas} overrides to a no-op
-   * because it sets its own height during {@code paintFrame()}.
+   * because it owns its height in {@link #prepareFrame()}.
    */
   protected void setupParentHeightListener(StackPane parent) {
     parent.heightProperty().addListener((obs, oldVal, newVal) -> {
@@ -126,44 +118,49 @@ public class GenomicCanvas extends Canvas {
     });
   }
 
-  /** Repaint only this canvas after a parent size change (coalesced per pulse). */
+  /** Repaint only this canvas after a parent size change (via {@link PaintScheduler}). */
   protected final void requestLocalRedraw() {
-    if (localRedrawPending) {
-      return;
-    }
-    localRedrawPending = true;
-    Platform.runLater(() -> {
-      localRedrawPending = false;
-      draw();
-    });
+    draw();
   }
 
   /**
-   * Safe paint entry for scene-attached canvases. Marshals off the FX thread and
-   * coalesces re-entrant paints so {@link GraphicsContext} is never written nested
-   * or from a worker (avoids NGCanvas PrismFont↔Paint ClassCastException).
+   * Request a main-layer paint. Does not write {@link GraphicsContext} synchronously —
+   * {@link PaintScheduler} owns the write on the FX pulse.
    */
   public final void draw() {
-    if (!Platform.isFxApplicationThread()) {
-      Platform.runLater(this::draw);
-      return;
-    }
-    if (paintInProgress) {
-      paintAgain = true;
-      return;
-    }
-    paintInProgress = true;
-    try {
-      do {
-        paintAgain = false;
-        paintFrame();
-      } while (paintAgain);
-    } finally {
-      paintInProgress = false;
-    }
+    PaintScheduler.request(paintMainTask);
   }
 
-  /** Subclass paint body — always invoked on the FX thread, never nested. */
+  /**
+   * Request a reactive-layer paint (hover / selection / zoom preview). Sole path that
+   * should lead to {@link #reactiveGc} writes.
+   */
+  public final void requestReactive() {
+    PaintScheduler.request(paintReactiveTask);
+  }
+
+  /** Layout before any GC write (e.g. ChromosomeCanvas height). */
+  protected void prepareFrame() {}
+
+  private void paintMain() {
+    prepareFrame();
+    paintFrame();
+    requestReactive();
+  }
+
+  private void paintReactive() {
+    if (reactiveGc == null) {
+      return;
+    }
+    if (zoomController.paintReactivePreviewIfActive()) {
+      return;
+    }
+    reactiveGc.clearRect(0, 0, getWidth(), getHeight());
+    paintHoverBorderIfNeeded();
+    restoreReactiveOverlays();
+  }
+
+  /** Subclass main-layer paint body — only invoked by {@link PaintScheduler}. */
   protected void paintFrame() {
     drawMiddleLines();
   }
@@ -264,8 +261,16 @@ public class GenomicCanvas extends Canvas {
       secondaryDragAnchorInitialized = false;
       primaryDragAnchorInitialized = event.isPrimaryButtonDown();
     });
-    reactiveCanvas.setOnMouseDragged(event -> { mouseDragged = true; drawStack.nav.navigating = true; handleDrag(event); onDragActive(); });
-    reactiveCanvas.setOnScroll(event -> { drawStack.nav.navigating = true; handleScroll(event); } );
+    reactiveCanvas.setOnMouseDragged(event -> {
+      mouseDragged = true;
+      drawStack.nav.navigating = true;
+      handleDrag(event);
+      onDragActive();
+    });
+    reactiveCanvas.setOnScroll(event -> {
+      drawStack.nav.navigating = true;
+      handleScroll(event);
+    });
     reactiveCanvas.setOnMouseReleased(event -> {
       handleMouseRelease(event);
       // Clear the drag flag shortly after release so the click event (which fires
@@ -446,7 +451,7 @@ public class GenomicCanvas extends Canvas {
   protected void handleMouseRelease(MouseEvent event) {
     secondaryDragAnchorInitialized = false;
     primaryDragAnchorInitialized = false;
-    clearReactive();
+    requestReactive();
 
     boolean wasLineZoomer = zoomController.isLineZoomer();
     boolean handled = zoomController.onPrimaryRelease(mousePressedX, mouseDraggedX, screenPosToChromPos);
@@ -473,15 +478,10 @@ public class GenomicCanvas extends Canvas {
     // Right-click pan release or no-op — trigger redraw to start BAM fetch
     update.set(!update.get());
   }
-  protected void clearReactive() {
-    if (reactiveGc == null) return;
-    reactiveGc.clearRect(0, 0, getWidth(), getHeight());
-    paintHoverBorderIfNeeded();
-  }
 
   /**
-   * Multi-stack hover outline on the reactive layer only. Cleared/redrawn with
-   * {@link #clearReactive()} so main-canvas paints stay untouched.
+   * Multi-stack hover outline on the reactive layer only — written only from
+   * {@link #paintReactive()}.
    */
   protected void paintHoverBorderIfNeeded() {
     if (reactiveGc == null) return;
@@ -492,31 +492,30 @@ public class GenomicCanvas extends Canvas {
     reactiveGc.strokeRect(1, -1, getWidth() - 2, getHeight() + 2);
   }
 
-  /**
-   * Refresh hover outline + any subclass reactive overlays without a full redraw.
-   */
+  /** Request reactive-layer refresh (hover outline + subclass overlays). */
   protected void refreshHoverChrome() {
-    if (isReactiveOverlayReserved()) return;
-    clearReactive();
-    restoreReactiveOverlays();
+    requestReactive();
   }
 
-  /** Re-paint reactive overlays after {@link #clearReactive()} (hover, selection, etc.). */
+  /**
+   * Subclass reactive overlays — only invoked from {@link #paintReactive()} after
+   * the layer was cleared (or while zoom preview owns the layer).
+   */
   protected void restoreReactiveOverlays() {}
 
   private static void refreshHoverChromeAll() {
     for (DrawStack stack : stackManager.getStacks()) {
-      refreshHoverChrome(stack.chromosomeCanvas);
-      refreshHoverChrome(stack.sampleAggregateCanvas);
-      refreshHoverChrome(stack.sampleTrackCanvas);
-      refreshHoverChrome(stack.featureAggregateCanvas);
-      refreshHoverChrome(stack.featureTrackCanvas);
+      requestReactive(stack.chromosomeCanvas);
+      requestReactive(stack.sampleAggregateCanvas);
+      requestReactive(stack.sampleTrackCanvas);
+      requestReactive(stack.featureAggregateCanvas);
+      requestReactive(stack.featureTrackCanvas);
     }
   }
 
-  private static void refreshHoverChrome(GenomicCanvas canvas) {
+  private static void requestReactive(GenomicCanvas canvas) {
     if (canvas != null) {
-      canvas.refreshHoverChrome();
+      canvas.requestReactive();
     }
   }
 

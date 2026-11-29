@@ -246,10 +246,10 @@ public class AlignmentFile implements Closeable {
       return cache;
     }
 
-    if (stack.nav.lineZoomerActive || stack.nav.animationRunning || CytobandCanvas.isDragging) {
+    if (!stack.nav.mayFetchDuringPan() || CytobandCanvas.isDragging) {
       return null;
     }
-    if (blockDuringNavigation && stack.nav.navigating) {
+    if (blockDuringNavigation && !stack.nav.mayFetch()) {
       return null;
     }
 
@@ -789,14 +789,14 @@ public class AlignmentFile implements Closeable {
     }
 
     // Block all new fetches during zoom animation or cytoband dragging
-    if (stack.nav.animationRunning || CytobandCanvas.isDragging) {
+    if (!stack.nav.mayFetchDuringPan() || CytobandCanvas.isDragging) {
       clearLoadingIfIdle(sc);
       return sc.cachedReads.get(); // return stale or empty, no new fetches
     }
     
     // During active navigation, callers that request blocking should reuse cached
     // data only and defer any new fetch start until navigation settles.
-    if (blockDuringNavigation && stack.nav.navigating) {
+    if (blockDuringNavigation && !stack.nav.mayFetch()) {
       clearLoadingIfIdle(sc);
       return sc.cachedReads.get();
     }

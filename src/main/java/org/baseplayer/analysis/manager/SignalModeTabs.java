@@ -181,7 +181,7 @@ final class SignalModeTabs {
             signalComp.getValue(),
             cb.scheduleSignalComparison(),
             cb.scheduleImmediateSignalComparison(),
-            cb.suppressFilterEvents());
+            cb.filterEvents()::isSuppressed);
         comparisonPanel.configurePresenceOnlyForSignal();
         comparisonPanel.syncSharedSampleRangeBoundsForSignal();
         org.baseplayer.analysis.AnalysisSession.get().setActiveSignalDatasetId(dataset.getId());

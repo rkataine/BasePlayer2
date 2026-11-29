@@ -159,7 +159,7 @@ public class ChromosomeCanvas extends GenomicCanvas {
           aminoAcidPopup.hide();
           setSelectedGeneHighlight(geneHit.id(), transcriptId);
           genePopup.show(geneHit, drawStack, owner, screenX + 10, screenY + 10, transcriptId);
-          drawReactive();
+          requestReactive();
         } else {
           genePopup.hide();
           clearSelectedGeneHighlight();
@@ -212,14 +212,14 @@ public class ChromosomeCanvas extends GenomicCanvas {
       lastHitGene = geneAtMouse;
 
       reactiveCanvas.setCursor((hoveredAminoAcid != null || hoveredGene != null) ? Cursor.HAND : Cursor.DEFAULT);
-      drawReactive();
+      requestReactive();
     });
     
     reactiveCanvas.setOnMouseExited(event -> clearHover());
   }
 
   /**
-   * Gene canvas owns its height during {@link #draw()}. Listening to the parent
+   * Gene canvas owns its height in {@link #prepareFrame()}. Listening to the parent
    * StackPane height (default {@link GenomicCanvas} behavior) creates a redraw loop
    * once content-sized canvas updates propagate: setHeight → parent resize → update → draw.
    * Viewport changes are already handled via {@code chromScrollPane} listeners in {@link DrawStack}.
@@ -228,7 +228,10 @@ public class ChromosomeCanvas extends GenomicCanvas {
   protected void setupParentHeightListener(StackPane parent) {
     // intentionally empty
   }
-  
+
+  private StackingAlgorithm.StackResult<Gene> laidOutStack;
+  private Map<Gene, RenderSpec> laidOutSpecs;
+
   private void clearHover() {
     if (hoveredGene != null || hoveredAminoAcid != null) {
       hoveredGene = null;
@@ -236,7 +239,7 @@ public class ChromosomeCanvas extends GenomicCanvas {
       lastHitGene = null;
       lastHitAminoAcid = null;
       getReactiveCanvas().setCursor(javafx.scene.Cursor.DEFAULT);
-      drawReactive();
+      requestReactive();
     }
   }
 
@@ -267,9 +270,7 @@ public class ChromosomeCanvas extends GenomicCanvas {
   private void clearSelectedGeneHighlight() {
     selectedGeneId = null;
     selectedTranscriptId = null;
-    if (reactiveGc != null) {
-      clearReactive();
-    }
+    requestReactive();
   }
 
   private DrawGene.GeneHitBox findSelectedGeneHitBox() {
@@ -362,9 +363,8 @@ public class ChromosomeCanvas extends GenomicCanvas {
     return showManeOnly;
   }
 
-  private void drawReactive() {
-    clearReactive();
-
+  @Override
+  protected void restoreReactiveOverlays() {
     DrawGene.GeneHitBox selectedHit = findSelectedGeneHitBox();
     if (selectedHit != null) {
       drawGeneHitHighlight(selectedHit, Color.rgb(255, 220, 150, 0.95));
@@ -376,20 +376,14 @@ public class ChromosomeCanvas extends GenomicCanvas {
       return;
     }
 
-    if (hoveredGene == null) return;
+    if (hoveredGene == null) {
+      return;
+    }
     for (DrawGene.GeneHitBox hitBox : drawGene.hitBoxes) {
       if (hitBox.gene() == hoveredGene) {
         drawGeneHitHighlight(hitBox, Color.WHITE);
         break;
       }
-    }
-  }
-
-  @Override
-  protected void restoreReactiveOverlays() {
-    if (hoveredGene != null || hoveredAminoAcid != null
-        || (selectedGeneId != null && genePopup.isShowing())) {
-      drawReactive();
     }
   }
 
@@ -474,20 +468,19 @@ public class ChromosomeCanvas extends GenomicCanvas {
   }
 
   @Override
+  protected void prepareFrame() {
+    layoutGeneCanvasHeight();
+  }
+
+  @Override
   protected void paintFrame() {
     gc.setFill(org.baseplayer.ui.theme.AppTheme.canvas().trackBackground());
     gc.fillRect(0, 0, getWidth(), getHeight());
 
     hoveredGene = null;
     hoveredAminoAcid = null;
-    if (!isDragging()) {
-      clearReactive();
-    }
 
-    drawGenes();
-    if (selectedGeneId != null && genePopup.isShowing()) {
-      drawReactive();
-    }
+    paintGenes();
     drawIndicators();
     drawExon.drawReferenceBases(getWidth(), getHeight());
     super.paintFrame();
@@ -506,57 +499,49 @@ public class ChromosomeCanvas extends GenomicCanvas {
     }
   }
 
-  void drawGenes() {
+  /** Compute gene stacking and apply canvas height before any GC write. */
+  private void layoutGeneCanvasHeight() {
+    laidOutStack = null;
+    laidOutSpecs = null;
+
     String currentChrom = drawStack.getChromosome();
-    
-		geneLoadingIndicator();
-    
     if (!AnnotationData.isGenesLoaded() || currentChrom == null) {
       ensureMinimumHeight();
       return;
     }
-    
+
     List<Gene> genes = AnnotationData.getGenesByChrom().get(currentChrom);
     if (genes == null) {
       ensureMinimumHeight();
       return;
     }
-    
+
     double viewStart = drawStack.getViewStart();
     double viewEnd = drawStack.getViewEnd();
     double viewLength = drawStack.getViewLength();
     double canvasWidth = getWidth();
-    
-    GeneBiotypeVisibility biotypeVisibility = GeneBiotypeVisibility.get();
 
-    // Filter genes: always include cancer genes, others must be >= 1 pixel wide
+    GeneBiotypeVisibility biotypeVisibility = GeneBiotypeVisibility.get();
     List<Gene> filteredGenes = new ArrayList<>();
     for (Gene gene : genes) {
-      // Skip genes outside viewport
       if (gene.end() < viewStart || gene.start() > viewEnd) continue;
       if (!biotypeVisibility.isVisible(gene)) continue;
-      
+
       boolean isCancerGene = CosmicGenes.isCosmicGene(gene.name());
-      
-      // If showing only cancer genes, filter aggressively
       if (org.baseplayer.controllers.MainController.showOnlyCancerGenes) {
         if (isCancerGene) {
           filteredGenes.add(gene);
         }
+      } else if (isCancerGene) {
+        filteredGenes.add(gene);
       } else {
-        // Cancer genes always visible regardless of pixel width
-        if (isCancerGene) {
+        double genePixelWidth = ((gene.end() - gene.start()) / viewLength) * canvasWidth;
+        if (genePixelWidth >= 1.0) {
           filteredGenes.add(gene);
-        } else {
-          // For other genes, gene body must be at least 1 pixel wide
-          double genePixelWidth = ((gene.end() - gene.start()) / viewLength) * canvasWidth;
-          if (genePixelWidth >= 1.0) {
-            filteredGenes.add(gene);
-          }
         }
       }
     }
-    
+
     List<Gene> genesForStacking = new ArrayList<>();
     Map<Gene, RenderSpec> renderSpecs = new IdentityHashMap<>();
     for (Gene gene : filteredGenes) {
@@ -572,16 +557,13 @@ public class ChromosomeCanvas extends GenomicCanvas {
           continue;
         }
       }
-
       genesForStacking.add(gene);
       renderSpecs.put(gene, new RenderSpec(true, showManeOnly));
     }
 
-    // Stacking uses normal start-position order; visual extender already
-    // accounts for max(label width, gene width) per gene
-    StackingAlgorithm.StackResult<Gene> stacked = geneStacker.stack(genesForStacking, viewStart, viewEnd, canvasWidth);
+    StackingAlgorithm.StackResult<Gene> stacked =
+        geneStacker.stack(genesForStacking, viewStart, viewEnd, canvasWidth);
 
-    // Count actual rows used and resize canvas to fit all visible stacked rows.
     int usedRows = 0;
     for (int row = 0; row < stacked.getRowCount(); row++) {
       if (!stacked.getRow(row).isEmpty()) usedRows = row + 1;
@@ -589,46 +571,59 @@ public class ChromosomeCanvas extends GenomicCanvas {
     double contentHeight = DrawGene.GENE_AREA_TOP
         + usedRows * (DrawGene.GENE_ROW_HEIGHT + DrawExon.GENE_LABEL_HEIGHT)
         + 10;
-    double minHeight = drawStack.chromScrollPane != null 
+    double minHeight = drawStack.chromScrollPane != null
         ? drawStack.chromScrollPane.getHeight() : 100;
     double canvasHeight = Math.max(contentHeight, minHeight);
-    // Only update height when it actually changed — avoids layout oscillation
-    // from setHeight → parent resize → update → draw → setHeight loop.
     if (Math.abs(getHeight() - canvasHeight) > 1.0) {
       setHeight(canvasHeight);
       getReactiveCanvas().setHeight(canvasHeight);
     }
-    
+
+    laidOutStack = stacked;
+    laidOutSpecs = renderSpecs;
+  }
+
+  private void paintGenes() {
+    geneLoadingIndicator();
+
+    if (laidOutStack == null || laidOutSpecs == null) {
+      return;
+    }
+
+    double viewStart = drawStack.getViewStart();
+    double viewLength = drawStack.getViewLength();
+    double canvasWidth = getWidth();
+
     drawGene.clearHitBoxes();
     drawExon.clearHitBoxes();
-    
+
     gc.save();
     gc.setFont(AppFonts.getUIFont(DrawGene.GENE_FONT_SIZE));
     gc.setTextAlign(TextAlignment.LEFT);
-    
-    // Use stacker's row assignments directly to ensure no overlaps
-    for (int row = 0; row < stacked.getRowCount(); row++) {
-      double rowY = DrawGene.GENE_AREA_TOP + row * (DrawGene.GENE_ROW_HEIGHT + DrawExon.GENE_LABEL_HEIGHT);
-      for (Gene gene : stacked.getRow(row)) {
-        RenderSpec spec = renderSpecs.get(gene);
+
+    for (int row = 0; row < laidOutStack.getRowCount(); row++) {
+      double rowY = DrawGene.GENE_AREA_TOP
+          + row * (DrawGene.GENE_ROW_HEIGHT + DrawExon.GENE_LABEL_HEIGHT);
+      for (Gene gene : laidOutStack.getRow(row)) {
+        RenderSpec spec = laidOutSpecs.get(gene);
         boolean drawLabel = spec == null || spec.drawLabel();
         boolean maneOnly = spec == null ? useManeOnlyForGene() : spec.maneOnly();
         drawGene.drawGene(gene, rowY, viewStart, viewLength, canvasWidth, maneOnly, drawLabel);
       }
     }
-    
+
     gc.restore();
   }
 
   void geneLoadingIndicator() {
-		if (AnnotationData.isGenesLoaded()) return;
-		gc.save();
-		gc.setFill(Color.LIGHTGRAY);
-		gc.setFont(AppFonts.getUIFont());
-		gc.setTextAlign(TextAlignment.LEFT);
-		gc.fillText("Loading genes...", 10, DrawGene.GENE_AREA_TOP + 12);
-		gc.restore();
-	}
+    if (AnnotationData.isGenesLoaded()) return;
+    gc.save();
+    gc.setFill(Color.LIGHTGRAY);
+    gc.setFont(AppFonts.getUIFont());
+    gc.setTextAlign(TextAlignment.LEFT);
+    gc.fillText("Loading genes...", 10, DrawGene.GENE_AREA_TOP + 12);
+    gc.restore();
+  }
 
   private void ensureMinimumHeight() {
     double minHeight = drawStack.chromScrollPane != null

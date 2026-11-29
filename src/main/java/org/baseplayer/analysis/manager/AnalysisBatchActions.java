@@ -65,7 +65,7 @@ final class AnalysisBatchActions {
     // ── Scheduling ────────────────────────────────────────────────────────────
 
     private boolean filterEventsBlocked() {
-        return ctx.suppressFilterApplyEvents || ctx.isAllChromosomeAnnotationRunning();
+        return ctx.filterEvents.isSuppressed() || ctx.isAllChromosomeAnnotationRunning();
     }
 
     /** Debounced filter update: rapid slider movements trigger one update after the last change. */
@@ -83,14 +83,14 @@ final class AnalysisBatchActions {
 
     /** Debounced Signal Sample Comparison apply (slider); writes {@code SignalComparisonSettings}. */
     void scheduleSignalComparisonUpdate() {
-        if (!ctx.suppressFilterApplyEvents && !ctx.isAllChromosomeAnnotationRunning()) {
+        if (!ctx.filterEvents.isSuppressed() && !ctx.isAllChromosomeAnnotationRunning()) {
             signalComparisonDebounce.schedule();
         }
     }
 
     /** Immediate Signal Sample Comparison apply (gene/tags/window/Apply button). */
     void scheduleImmediateSignalComparisonApply() {
-        if (!ctx.suppressFilterApplyEvents && !ctx.isAllChromosomeAnnotationRunning()) {
+        if (!ctx.filterEvents.isSuppressed() && !ctx.isAllChromosomeAnnotationRunning()) {
             signalComparisonImmediate.schedule();
         }
     }
@@ -109,8 +109,7 @@ final class AnalysisBatchActions {
     }
 
     public void loadFilterState(VariantFilter filter) {
-        ctx.suppressFilterApplyEvents = true;
-        try {
+        try (org.baseplayer.util.EventGate _ = ctx.filterEvents.suppress()) {
             VariantFilter point = filter != null && filter.getPointSlice() != null
                 ? filter.getPointSlice()
                 : filter;
@@ -123,18 +122,16 @@ final class AnalysisBatchActions {
             if (ctx.modeHost.sv() != null) {
                 ctx.modeHost.sv().loadSlice(sv);
             }
-        } finally {
-            ctx.suppressFilterApplyEvents = false;
-            cancelPendingFilterTimers();
-            ctx.pendingReloadFilter = null;
-            for (VariantClassWorkspace ws : ctx.workspaces()) {
-                ws.hideReloadBanner();
-            }
+        }
+        cancelPendingFilterTimers();
+        ctx.pendingReloadFilter = null;
+        for (VariantClassWorkspace ws : ctx.workspaces()) {
+            ws.hideReloadBanner();
         }
     }
 
     void applyFiltersNow() {
-        if (ctx.suppressFilterApplyEvents) {
+        if (ctx.filterEvents.isSuppressed()) {
             return;
         }
 
@@ -187,7 +184,7 @@ final class AnalysisBatchActions {
         if (!pendingOnDemandFieldReload) {
             return;
         }
-        if (ctx.suppressFilterApplyEvents) {
+        if (ctx.filterEvents.isSuppressed()) {
             return;
         }
         if (ctx.isAllChromosomeAnnotationRunning()) {

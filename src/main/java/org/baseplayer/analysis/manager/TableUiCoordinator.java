@@ -53,8 +53,9 @@ final class TableUiCoordinator {
     private final ExportCoordinator export;
     private final Nodes n;
 
-    private volatile boolean rebuildRunning = false;
-    private volatile boolean rebuildNeeded = false;
+    private final org.baseplayer.util.CoalescingJob rebuildJob =
+        new org.baseplayer.util.CoalescingJob();
+    private volatile VariantFilter pendingRebuildFilter;
     private volatile ThreadRunner.RunnerTask tableRebuildTask;
 
     private final AnnotationFeatureTabs features;
@@ -82,18 +83,16 @@ final class TableUiCoordinator {
 
     /** Clear stuck rebuild flag when ThreadRunner is idle after Cancel. */
     void clearStuck() {
-        if (rebuildRunning) {
-            ThreadRunner.RunnerTask t = tableRebuildTask;
-            if (t == null || t.isCompleted() || t.isCancelled()) {
-                tableRebuildTask = null;
-                rebuildRunning = false;
-            }
+        ThreadRunner.RunnerTask t = tableRebuildTask;
+        if (t == null || t.isCompleted() || t.isCancelled()) {
+            tableRebuildTask = null;
+            rebuildJob.clearStuck();
         }
     }
 
     /** A rebuild was requested while the chromosome is still loading; run it on completion. */
     void markRebuildNeeded() {
-        rebuildNeeded = true;
+        rebuildJob.armPending();
     }
 
     /** Task used for progress suffix while LOH is calculated (see batch actions). */
@@ -104,34 +103,35 @@ final class TableUiCoordinator {
     // ── Rebuild scheduling ────────────────────────────────────────────────────
 
     void scheduleRebuild(VariantFilter filter) {
-        rebuildNeeded = true;
+        pendingRebuildFilter = filter;
         if (ctx.isCurrentChromosomeStillLoading()) {
+            rebuildJob.armPending();
             return;
         }
-        if (!rebuildRunning) rebuildTables(filter);
+        rebuildJob.request(this::startRebuild);
     }
 
-    private void rebuildTables(VariantFilter filter) {
+    private void startRebuild(int gen) {
+        VariantFilter filter = pendingRebuildFilter;
         final VariantFilter filterSnapshot;
         try {
             filterSnapshot = filter == null ? new VariantFilter() : filter.copy();
         } catch (RuntimeException ex) {
-            rebuildNeeded = false;
+            rebuildJob.finished(gen, this::startRebuild);
             if (ctx.busyGate != null) {
                 ctx.busyGate.cancelDelayedLoadingModal();
             }
             return;
         }
         if (ctx.sourceVariantLists == null || ctx.sourceVariantLists.isEmpty()) {
-            rebuildNeeded = false;
+            rebuildJob.finished(gen, this::startRebuild);
             if (ctx.busyGate != null) {
                 ctx.busyGate.cancelDelayedLoadingModal();
             }
             return;
         }
         final List<VcfManager.CachedChromosomeVariants> snapshots = new ArrayList<>(ctx.sourceVariantLists);
-        rebuildRunning = true;
-        rebuildNeeded = false;
+        final int myGen = gen;
 
         // Track via ThreadRunner so Variant Manager overlay + LoadingPopup show
         // spinner / "Updating tables…" while gene groups are built.
@@ -139,31 +139,30 @@ final class TableUiCoordinator {
             "Updating tables…",
             () -> TableRebuildService.build(
                 snapshots, filterSnapshot, false, null, null),
-            this::finishTableRebuild);
+            result -> finishTableRebuild(result, myGen));
     }
 
-    private void finishTableRebuild(TableRebuildService.TableRebuildResult result) {
+    private void finishTableRebuild(TableRebuildService.TableRebuildResult result, int gen) {
         if (result == null) {
             tableRebuildTask = null;
-            rebuildRunning = false;
             if (ctx.busyGate != null) {
                 ctx.busyGate.cancelDelayedLoadingModal();
             }
-            if (rebuildNeeded && ctx.vcfManager != null) {
-                scheduleRebuild(ctx.vcfManager.getCurrentFilter());
+            if (ctx.vcfManager != null) {
+                pendingRebuildFilter = ctx.vcfManager.getCurrentFilter();
             }
+            rebuildJob.finished(gen, this::startRebuild);
             return;
         }
 
         // Same path as AF/GQ: build collapsed gene groups on FX (sample lists deferred).
         // Heavy/modal path kept for callers that set redrawCanvases (legacy comparison).
         if (result.redrawCanvases()) {
-            finishTableRebuildHeavy(result);
+            finishTableRebuildHeavy(result, gen);
             return;
         }
 
         tableRebuildTask = null;
-        rebuildRunning = false;
         try {
             applyTableRebuildResultLight(result, null);
             // Slider/filter light path used to skip canvas redraw; early applyFilter redraw
@@ -178,9 +177,10 @@ final class TableUiCoordinator {
             if (ctx.busyGate != null) {
                 ctx.busyGate.cancelDelayedLoadingModal();
             }
-            if (rebuildNeeded && ctx.vcfManager != null) {
-                scheduleRebuild(ctx.vcfManager.getCurrentFilter());
+            if (ctx.vcfManager != null) {
+                pendingRebuildFilter = ctx.vcfManager.getCurrentFilter();
             }
+            rebuildJob.finished(gen, this::startRebuild);
         }
     }
 
@@ -188,8 +188,9 @@ final class TableUiCoordinator {
      * Second loading-modal phase after comparison: prebuild {@link GeneGroup}s off FX,
      * bind them with a light FX apply, then defer canvas redraw so the popup never freezes.
      */
-    private void finishTableRebuildHeavy(TableRebuildService.TableRebuildResult result) {
+    private void finishTableRebuildHeavy(TableRebuildService.TableRebuildResult result, int gen) {
         // Prebuild unfiltered groups; selected-tab search is re-applied after bind.
+        final int myGen = gen;
         tableRebuildTask = ThreadRunner.get().submit(
             "Updating tables…",
             () -> buildPrebuiltTableUi(result, "", "", ""),
@@ -211,13 +212,12 @@ final class TableUiCoordinator {
                     }
                 } finally {
                     tableRebuildTask = null;
-                    rebuildRunning = false;
-                    deferPostHeavyUi(result.redrawCanvases());
+                    deferPostHeavyUi(result.redrawCanvases(), myGen);
                 }
             });
     }
 
-    private void deferPostHeavyUi(boolean redrawCanvases) {
+    private void deferPostHeavyUi(boolean redrawCanvases, int gen) {
         Platform.runLater(() -> {
             try {
                 if (redrawCanvases && ctx.vcfManager != null) {
@@ -230,9 +230,10 @@ final class TableUiCoordinator {
             if (ctx.busyGate != null) {
                 ctx.busyGate.cancelDelayedLoadingModal();
             }
-            if (rebuildNeeded && ctx.vcfManager != null) {
-                scheduleRebuild(ctx.vcfManager.getCurrentFilter());
+            if (ctx.vcfManager != null) {
+                pendingRebuildFilter = ctx.vcfManager.getCurrentFilter();
             }
+            rebuildJob.finished(gen, this::startRebuild);
         });
     }
 
@@ -257,9 +258,27 @@ final class TableUiCoordinator {
 
     /** FX side of a region load; stamps idle so {@code loadData} does not rebuild again. */
     void finishPostLoad(TableRebuildService.TableRebuildResult result) {
-        rebuildRunning = false;
-        rebuildNeeded = false;
-        finishTableRebuild(result);
+        rebuildJob.clearStuck();
+        tableRebuildTask = null;
+        if (result == null) {
+            if (ctx.busyGate != null) {
+                ctx.busyGate.cancelDelayedLoadingModal();
+            }
+            return;
+        }
+        try {
+            applyTableRebuildResultLight(result, null);
+            if (ctx.vcfManager != null) {
+                ctx.vcfManager.redrawSampleCanvases();
+            }
+        } catch (Throwable t) {
+            System.err.println("Variant table apply failed: " + t.getMessage());
+            t.printStackTrace();
+        } finally {
+            if (ctx.busyGate != null) {
+                ctx.busyGate.cancelDelayedLoadingModal();
+            }
+        }
     }
 
     // ── Prebuilt groups (worker) ──────────────────────────────────────────────

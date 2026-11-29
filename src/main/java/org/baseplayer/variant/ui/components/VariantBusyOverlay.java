@@ -5,7 +5,6 @@ import java.util.List;
 import org.baseplayer.io.VcfManager;
 import org.baseplayer.services.ThreadRunner;
 
-import javafx.animation.Timeline;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.ProgressIndicator;
@@ -14,7 +13,7 @@ import javafx.scene.layout.VBox;
 
 /**
  * Variant Manager busy overlay: dims the window and shows spinner + status while
- * ThreadRunner work (load / annotate / table update) or annotate-all is running.
+ * {@link ThreadRunner} has active tasks. Pure observer — no busy ownership flags.
  */
 public class VariantBusyOverlay {
 
@@ -28,11 +27,10 @@ public class VariantBusyOverlay {
 
     private Nodes nodes;
     private LockTargets lockTargets;
-    private Timeline loadingModalDelayTimer;
-    private volatile boolean allChromosomeAnnotationRunning;
-    private volatile ThreadRunner.RunnerTask allChromosomeAnnotationTask;
-    /** Explicit status (e.g. "Annotating"); otherwise derived from active ThreadRunner tasks. */
+    /** Display override (e.g. "Annotating"); otherwise derived from ThreadRunner. */
     private String statusMessage;
+    /** Gate task for annotate-all progress suffixes — not a busy source of truth. */
+    private ThreadRunner.RunnerTask progressTask;
 
     public void install(Nodes nodes) {
         this.nodes = nodes;
@@ -43,26 +41,12 @@ public class VariantBusyOverlay {
         this.lockTargets = lockTargets;
     }
 
-    public void setAllChromosomeAnnotationRunning(boolean running) {
-        this.allChromosomeAnnotationRunning = running;
-        if (running) {
-            statusMessage = "Annotating";
-        } else if ("Annotating".equals(statusMessage)) {
-            statusMessage = null;
-        }
-        applyStatusChrome(isOverlayVisible());
+    public void setProgressTask(ThreadRunner.RunnerTask task) {
+        this.progressTask = task;
     }
 
-    public boolean isAllChromosomeAnnotationRunning() {
-        return allChromosomeAnnotationRunning;
-    }
-
-    public void setAllChromosomeAnnotationTask(ThreadRunner.RunnerTask task) {
-        this.allChromosomeAnnotationTask = task;
-    }
-
-    public ThreadRunner.RunnerTask getAllChromosomeAnnotationTask() {
-        return allChromosomeAnnotationTask;
+    public ThreadRunner.RunnerTask getProgressTask() {
+        return progressTask;
     }
 
     /** Show spinner + status text (e.g. gene annotation after a region load). */
@@ -91,6 +75,7 @@ public class VariantBusyOverlay {
 
     public void hide() {
         clearStatusMessage();
+        progressTask = null;
         hideVisualOnly();
     }
 
@@ -106,7 +91,7 @@ public class VariantBusyOverlay {
      * Forward all-chromosome progress to the ThreadRunner / LoadingPopup.
      */
     public void updateProgress(VcfManager.AllChromosomeProgress progress) {
-        if (!allChromosomeAnnotationRunning || progress == null) {
+        if (progress == null) {
             return;
         }
 
@@ -114,35 +99,26 @@ public class VariantBusyOverlay {
         String message = progress.chromosome()
             + " (" + completed + "/" + progress.totalChromosomes() + ")"
             + ", rows: " + progress.totalRows();
-        ThreadRunner.RunnerTask task = allChromosomeAnnotationTask;
+        ThreadRunner.RunnerTask task = progressTask;
         if (task != null) {
             task.setProgressSuffix(message);
             ThreadRunner.get().notifyDescriptionChanged();
         }
         if ("Annotating".equals(statusMessage) || statusMessage == null) {
-            // Keep VM label short; detail stays in LoadingPopup.
             statusMessage = "Annotating";
             applyStatusChrome(true);
         }
     }
 
     /**
-     * Sync overlay + lock targets with ThreadRunner busy state and annotation flag.
-     *
-     * <p>{@link #allChromosomeAnnotationRunning} is owned by annotate-all / discover-all
-     * entry points and cleared only on completion — do not clear it here when the task
-     * list is briefly empty (before {@code Platform.runLater} submits work, or between
-     * nested annotate → pattern/DE steps).
+     * Sync overlay + lock targets with ThreadRunner busy state only.
      */
     public void syncBusyOverlay() {
-        boolean tasksRunning = !ThreadRunner.get().getActiveTasks().isEmpty();
-        if (!tasksRunning && !allChromosomeAnnotationRunning) {
-            allChromosomeAnnotationTask = null;
+        boolean busy = !ThreadRunner.get().getActiveTasks().isEmpty();
+        if (!busy) {
+            progressTask = null;
             statusMessage = null;
-        } else if (allChromosomeAnnotationRunning && statusMessage == null) {
-            statusMessage = "Annotating";
         }
-        boolean busy = tasksRunning || allChromosomeAnnotationRunning;
         setControlsLocked(busy);
         if (busy) {
             if (nodes != null && nodes.loadingModal() != null) {
@@ -165,13 +141,9 @@ public class VariantBusyOverlay {
         }
     }
 
+    /** Compatibility no-op — delayed modal timer removed. */
     public void cancelDelayedLoadingModal() {
-        if (loadingModalDelayTimer != null) {
-            loadingModalDelayTimer.stop();
-            loadingModalDelayTimer = null;
-        }
-        if (!allChromosomeAnnotationRunning
-                && ThreadRunner.get().getActiveTasks().isEmpty()) {
+        if (ThreadRunner.get().getActiveTasks().isEmpty()) {
             hide();
         } else {
             syncBusyOverlay();
@@ -210,9 +182,6 @@ public class VariantBusyOverlay {
         }
         if (statusMessage != null) {
             return statusMessage;
-        }
-        if (allChromosomeAnnotationRunning) {
-            return "Annotating";
         }
         List<ThreadRunner.RunnerTask> tasks = ThreadRunner.get().getActiveTasks();
         if (tasks.isEmpty()) {

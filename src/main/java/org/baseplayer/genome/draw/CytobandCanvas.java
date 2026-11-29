@@ -7,12 +7,12 @@ import org.baseplayer.annotation.AnnotationData;
 import org.baseplayer.annotation.AnnotationLoader;
 import org.baseplayer.draw.DrawStack;
 import org.baseplayer.draw.GenomicCanvas;
+import org.baseplayer.draw.PaintScheduler;
 import org.baseplayer.genome.Cytoband;
 import org.baseplayer.genome.gene.GeneLocation;
 import org.baseplayer.utils.AppFonts;
 import org.baseplayer.utils.BaseUtils;
 
-import javafx.application.Platform;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.control.Tooltip;
@@ -56,10 +56,8 @@ public class CytobandCanvas extends Canvas {
   private double indicatorDragStartX = 0;
   private double indicatorViewStartPos = 0;
 
-  /** Coalesce re-entrant / off-FX paints (same contract as {@link GenomicCanvas#draw()}). */
-  private boolean paintInProgress;
-  private boolean paintAgain;
-  
+  private final Runnable paintTask = this::paintFrame;
+
   public CytobandCanvas(DrawStack drawStack) {
     this.drawStack = drawStack;
     this.gc = getGraphicsContext2D();
@@ -207,26 +205,9 @@ public class CytobandCanvas extends Canvas {
     if (bandTooltip != null) bandTooltip.hide();
   }
   
+  /** Request a paint — {@link PaintScheduler} owns the GraphicsContext write. */
   public void draw() {
-    // Canvas GraphicsContext is not thread-safe; off-FX / nested paint corrupts the
-    // command buffer (ClassCastException PrismFont → Paint in NGCanvas).
-    if (!Platform.isFxApplicationThread()) {
-      Platform.runLater(this::draw);
-      return;
-    }
-    if (paintInProgress) {
-      paintAgain = true;
-      return;
-    }
-    paintInProgress = true;
-    try {
-      do {
-        paintAgain = false;
-        paintFrame();
-      } while (paintAgain);
-    } finally {
-      paintInProgress = false;
-    }
+    PaintScheduler.request(paintTask);
   }
 
   private void paintFrame() {
