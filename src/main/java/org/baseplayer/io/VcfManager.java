@@ -708,9 +708,6 @@ public class VcfManager {
                     phaseStartNs = System.nanoTime();
                     result.retainVariants(loadFilterSnapshot::passesCacheRetention);
                     result.rebuildVisibleChain(loadFilterSnapshot);
-                    if (!result.getLohRegions().isEmpty()) {
-                        annotator.annotateLohRegions(result, targetChromosome);
-                    }
                     result.setAnnotated(true);
                     long rebuildNs = System.nanoTime() - phaseStartNs;
 
@@ -749,6 +746,9 @@ public class VcfManager {
                 activeChromosomeLoadTask = null;
                 if (outcome == null || outcome.variants() == null) {
                     ServiceRegistry.getInstance().getRegionFetchCache().notifyChanged();
+                    // Interrupted / empty outcome: still refresh AM so seeded effect
+                    // categories appear without waiting for a successful annotate.
+                    GenomicCanvas.update.set(!GenomicCanvas.update.get());
                     startNextPendingChromosomeLoad();
                     return;
                 }
@@ -819,6 +819,9 @@ public class VcfManager {
                 fireAndClearChromosomeReadyCallback();
                 startNextPendingChromosomeLoad();
             });
+        if (activeChromosomeLoadTask != null) {
+            activeChromosomeLoadTask.onCancel(() -> finishCancelledChromosomeLoad(true));
+        }
     }
 
     /** Outcome of a region load: variants plus optional prebuilt Analysis tables. */
@@ -1095,12 +1098,29 @@ public class VcfManager {
     /** Cancel the in-flight load and invalidate its generation so stale results are dropped. */
     private void cancelActiveChromosomeLoad() {
         if (activeChromosomeLoadTask != null && !activeChromosomeLoadTask.isCompleted()) {
+            // RunnerTask.cancel → onCancel → finishCancelledChromosomeLoad.
             activeChromosomeLoadTask.cancel();
+            return;
         }
+        finishCancelledChromosomeLoad(false);
+    }
+
+    /**
+     * Clear chrom-load ownership after user Cancel or preemption, and refresh Analysis
+     * Manager so seeded effect categories can appear without a successful annotate.
+     */
+    private void finishCancelledChromosomeLoad(boolean bumpCanvas) {
         chromosomeLoadGeneration.incrementAndGet();
         activeChromosomeLoadTask = null;
         loading = false;
         loadingChromosome = null;
+        if (!bumpCanvas) {
+            return;
+        }
+        Platform.runLater(() -> {
+            ServiceRegistry.getInstance().getRegionFetchCache().notifyChanged();
+            GenomicCanvas.update.set(!GenomicCanvas.update.get());
+        });
     }
 
     private boolean isChromosomeVisibleOnAnyStack(String chromosome) {
@@ -1591,9 +1611,6 @@ public class VcfManager {
 
         variants.retainVariants(filter::passesCacheRetention);
         variants.rebuildVisibleChain(filter);
-        if (!variants.getLohRegions().isEmpty()) {
-            annotator.annotateLohRegions(variants, chromosome);
-        }
 
         // Mark the variants as annotated and store the filter info.
         // Use Long.MAX_VALUE so isFullChromosomeCached / RegionFetchCache agree with
@@ -1627,6 +1644,29 @@ public class VcfManager {
             VariantFilter filter,
             List<String> warnings,
             Consumer<VariantList> afterReady) {
+        return prepareChromosomeForGenomewideFold(chromosome, filter, warnings, afterReady, true);
+    }
+
+    /**
+     * Stream one chromosome for allele-CN calling: genotypes only, no gene annotation, not
+     * installed into {@code variantCache}. Caller keeps only {@code AlleleCnInterval}s.
+     */
+    public ChromFoldSource prepareChromosomeForAlleleCnCalling(
+            String chromosome,
+            VariantFilter filter,
+            List<String> warnings) {
+        return prepareChromosomeForGenomewideFold(chromosome, filter, warnings, null, false);
+    }
+
+    /**
+     * @param geneAnnotate when false, skip gene annotation (allele-CN calling only needs GTs)
+     */
+    private ChromFoldSource prepareChromosomeForGenomewideFold(
+            String chromosome,
+            VariantFilter filter,
+            List<String> warnings,
+            Consumer<VariantList> afterReady,
+            boolean geneAnnotate) {
         VariantFilter filterSnapshot = loadTimeFilterSnapshot(filter);
         List<File> files = getLoadedVcfFiles();
         if (files.isEmpty() || chromosome == null || chromosome.isBlank()) {
@@ -1635,7 +1675,10 @@ public class VcfManager {
         long loadEnd = resolveChromosomeLoadEnd(chromosome);
         VariantList cached = findCachedVariantList(chromosome);
         String requestedKey = filterSnapshot != null ? filterSnapshot.toLoadIdentityKey() : null;
-        boolean reusable = cached != null
+        // Allele-CN calling never reuses the gene-annotated cache: effect retention drops
+        // unannotated / INTERGENIC markers that parental hets often are.
+        boolean reusable = geneAnnotate
+            && cached != null
             && cached.isAnnotated()
             && !cached.isEmpty()
             && cached.getVcfCountWhenLoaded() == files.size()
@@ -1650,8 +1693,6 @@ public class VcfManager {
         }
 
         VariantList variants = new VariantList(chromosome);
-        VariantAnnotator annotator = new VariantAnnotator(
-            ServiceRegistry.getInstance().getReferenceGenomeService());
         final Set<VcfVariantType> knownTypesBeforeLoad = getSessionAvailableTypes();
         List<VcfData> vcfsToStream = new ArrayList<>();
         synchronized (this) {
@@ -1685,24 +1726,25 @@ public class VcfManager {
         if (Thread.currentThread().isInterrupted() || variants.isEmpty()) {
             return new ChromFoldSource(variants.isEmpty() ? null : variants, true);
         }
-        try {
-            annotator.annotate(variants, chromosome);
-            noteObservedEffectsFromList(variants);
-        } catch (Throwable t) {
-            if (warnings != null) {
-                warnings.add("Annotation failed for " + chromosome + ": " + t.getMessage());
+        if (geneAnnotate) {
+            try {
+                VariantAnnotator annotator = new VariantAnnotator(
+                    ServiceRegistry.getInstance().getReferenceGenomeService());
+                annotator.annotate(variants, chromosome);
+                noteObservedEffectsFromList(variants);
+            } catch (Throwable t) {
+                if (warnings != null) {
+                    warnings.add("Annotation failed for " + chromosome + ": " + t.getMessage());
+                }
+                return new ChromFoldSource(null, true);
             }
-            return new ChromFoldSource(null, true);
-        }
-        variants.retainVariants(filterSnapshot::passesCacheRetention);
-        variants.rebuildVisibleChain(filterSnapshot);
-        if (!variants.getLohRegions().isEmpty()) {
-            annotator.annotateLohRegions(variants, chromosome);
+            // Effect/display retention is for gene tables — not for genotype allele-CN calling.
+            variants.retainVariants(filterSnapshot::passesCacheRetention);
+            variants.rebuildVisibleChain(filterSnapshot);
         }
         if (afterReady != null) {
             afterReady.accept(variants);
         }
-        variants.rebuildVisibleChain(filterSnapshot);
         return new ChromFoldSource(variants, true);
     }
 
@@ -2146,38 +2188,7 @@ public class VcfManager {
      * common SV/CNV filename patterns.
      */
     private static boolean vcfNeedsOverlapAwareLoad(VcfData vcfData) {
-        if (vcfData == null) {
-            return false;
-        }
-        for (VcfVariantType type : vcfData.observedTypes) {
-            if (VariantTypeVisuals.isStructural(type)) {
-                return true;
-            }
-        }
-        if (vcfData.infoHeaderFields != null) {
-            for (VcfHeaderFieldDef field : vcfData.infoHeaderFields) {
-                if (field == null || field.id() == null) {
-                    continue;
-                }
-                String id = field.id();
-                if (id.equalsIgnoreCase("SVTYPE")
-                        || id.equalsIgnoreCase("SVLEN")
-                        || id.equalsIgnoreCase("CHR2")
-                        || id.equalsIgnoreCase("END2")) {
-                    return true;
-                }
-            }
-        }
-        String name = vcfData.file != null ? vcfData.file.getName().toLowerCase() : "";
-        return name.contains(".sv.")
-            || name.contains(".cnv.")
-            || name.contains("_sv.")
-            || name.contains("_cnv.")
-            || name.contains("cuddlysv")
-            || name.contains("manta")
-            || name.contains("delly")
-            || name.endsWith(".sv.vcf.gz")
-            || name.endsWith(".cnv.vcf.gz");
+        return vcfData != null && vcfData.looksStructural();
     }
 
     /**
@@ -2312,7 +2323,7 @@ public class VcfManager {
         if (changed) {
             ProjectSessionState.get().markDirty();
         }
-        // LOH AA/BB legend types are seeded only after Calculate LOH (regions exist).
+        // Genotype legend types follow loaded variants.
         // Keep live session document filter specs in sync (SSOT).
         if (!ProjectSessionState.get().isSuppressingDirty()) {
             SessionDocumentSync.writeVariantFilterFromRuntime(this);
@@ -2370,7 +2381,7 @@ public class VcfManager {
             if (list == null || list.isEmpty() || seen.put(list, Boolean.TRUE) != null) {
                 continue;
             }
-            // Visible-chain rebuild only; LOH regions require Calculate LOH.
+            // Visible-chain rebuild only; allele-CN segments require Calculate in the Inheritance tab.
             list.rebuildVisibleChain(filter);
         }
     }
@@ -2406,7 +2417,7 @@ public class VcfManager {
 
     /**
      * Apply filter metadata and invalidate visible chains without rebuilding on the FX thread.
-     * Use when a background task will rebuild chains (sample comparison / LOH).
+     * Use when a background task will rebuild chains (sample comparison / allele CN).
      */
     public void applyFilterDeferVisibleRebuild(VariantFilter filter) {
         applyFilter(filter, lastLoadedChromosome, false);
@@ -2500,15 +2511,10 @@ public class VcfManager {
     /**
      * True when the type was included in the filter used to materialize the current
      * chromosome cache (so canvas toggle alone can show/hide it).
-     * Synthetic LOH AA/BB regions are never VCF-loaded — they are materialized whenever
-     * the live filter is in LOH mode (or regions already exist on a cached list).
      */
     public synchronized boolean isTypeMaterializedInCache(VcfVariantType type) {
         if (type == null) {
             return false;
-        }
-        if (VariantTypeVisuals.isLohRegion(type)) {
-            return isLohCanvasMaterialized();
         }
         VariantFilter loaded = getCurrentLoadedFilter();
         if (loaded == null) {
@@ -2517,22 +2523,10 @@ public class VcfManager {
         return loaded.getAllowedTypes() != null && loaded.getAllowedTypes().contains(type);
     }
 
-    /** LOH arcs can be toggled without a VCF reload once regions have been calculated. */
-    public synchronized boolean isLohCanvasMaterialized() {
-        for (VariantList list : variantCache.values()) {
-            if (list != null && !list.getLohRegions().isEmpty()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /**
      * Types observed in any currently open VCF (union of {@link VcfData#getObservedTypes()}).
      * Recorded while streaming, before load filters — so a DEL-only reload does not erase
      * other types that were already seen for that file.
-     * When LOH mode is active (or regions exist), both synthetic LOH AA and LOH BB are
-     * included so aggregate legends can toggle them independently of VCF streaming.
      */
     public synchronized Set<VcfVariantType> getSessionAvailableTypes() {
         EnumSet<VcfVariantType> types = EnumSet.noneOf(VcfVariantType.class);
@@ -2540,12 +2534,6 @@ public class VcfManager {
             if (vcfData != null) {
                 types.addAll(vcfData.observedTypes);
             }
-        }
-        // Drop stale LOH entries left from older caches / ordinal shifts unless LOH is live.
-        if (!isLohCanvasMaterialized()) {
-            types.removeAll(VariantTypeVisuals.lohRegionTypes());
-        } else {
-            types.addAll(VariantTypeVisuals.lohRegionTypes());
         }
         return types;
     }
@@ -3292,6 +3280,7 @@ public class VcfManager {
             this.infoHeaderFields = reader != null ? reader.getInfoHeaderDefs() : List.of();
             this.filterHeaderFields = reader != null ? reader.getFilterHeaderDefs() : List.of();
             this.formatHeaderFields = reader != null ? reader.getFormatHeaderDefs() : List.of();
+            seedExpectedEffectsFromKind();
         }
 
         /** Register from project-saved metadata (no open {@link VcfReader}). */
@@ -3313,6 +3302,60 @@ public class VcfManager {
                 filterHeaderFields != null ? List.copyOf(filterHeaderFields) : List.of();
             this.formatHeaderFields =
                 formatHeaderFields != null ? List.copyOf(formatHeaderFields) : List.of();
+            seedExpectedEffectsFromKind();
+        }
+
+        /**
+         * True when headers / filename / observed types indicate an SV/CNV VCF.
+         * Same heuristics as overlap-aware chrom load.
+         */
+        public boolean looksStructural() {
+            for (VcfVariantType type : observedTypes) {
+                if (VariantTypeVisuals.isStructural(type)) {
+                    return true;
+                }
+            }
+            if (infoHeaderFields != null) {
+                for (VcfHeaderFieldDef field : infoHeaderFields) {
+                    if (field == null || field.id() == null) {
+                        continue;
+                    }
+                    String id = field.id();
+                    if (id.equalsIgnoreCase("SVTYPE")
+                            || id.equalsIgnoreCase("SVLEN")
+                            || id.equalsIgnoreCase("CHR2")
+                            || id.equalsIgnoreCase("END2")) {
+                        return true;
+                    }
+                }
+            }
+            String name = file != null ? file.getName().toLowerCase(java.util.Locale.ROOT) : "";
+            return name.contains(".sv.")
+                || name.contains(".cnv.")
+                || name.contains("_sv.")
+                || name.contains("_cnv.")
+                || name.contains("cuddlysv")
+                || name.contains("manta")
+                || name.contains("delly")
+                || name.endsWith(".sv.vcf.gz")
+                || name.endsWith(".cnv.vcf.gz");
+        }
+
+        /**
+         * Seed Analysis Manager effect categories from VCF kind at open so Point/SV
+         * checkboxes appear even if the first chrom load is cancelled before annotate.
+         * Real annotate still unions more via {@link #noteEffect}.
+         */
+        void seedExpectedEffectsFromKind() {
+            if (!observedEffects.isEmpty()) {
+                return;
+            }
+            if (looksStructural()) {
+                noteEffects(EnumSet.of(VariantEffect.NONCODING_GENE, VariantEffect.INTERGENIC));
+            } else {
+                // Full Point palette (Missense…Intergenic); UI still skips generic CODING.
+                noteEffects(EnumSet.allOf(VariantEffect.class));
+            }
         }
 
         /** Install a restored mate index and mark the build complete. */

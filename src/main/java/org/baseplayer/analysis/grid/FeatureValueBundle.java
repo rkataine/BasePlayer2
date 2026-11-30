@@ -18,6 +18,8 @@ public final class FeatureValueBundle {
 
   private final List<SignalChannel> channels;
   private final Map<String, FeatureValueMatrix> byChannel = new LinkedHashMap<>();
+  /** Optional allele-CN representative genotype per gene×track (AA/BB/?). */
+  private final Map<String, Map<SampleTrack, String>> genotypesByUnit = new LinkedHashMap<>();
 
   public FeatureValueBundle(List<SignalChannel> channels) {
     this.channels = channels != null ? List.copyOf(channels) : List.of();
@@ -47,6 +49,31 @@ public final class FeatureValueBundle {
     if (m != null) {
       m.put(unitId, track, value);
     }
+  }
+
+  /** Store a non-blank representative genotype for {@code unitId} × {@code track}. */
+  public void putGenotype(String unitId, SampleTrack track, String genotype) {
+    if (unitId == null || unitId.isBlank() || track == null) {
+      return;
+    }
+    if (genotype == null || genotype.isBlank()) {
+      return;
+    }
+    genotypesByUnit
+        .computeIfAbsent(unitId, k -> new LinkedHashMap<>())
+        .put(track, genotype.trim());
+  }
+
+  public String genotype(String unitId, SampleTrack track) {
+    if (unitId == null || track == null) {
+      return null;
+    }
+    Map<SampleTrack, String> byTrack = genotypesByUnit.get(unitId);
+    if (byTrack == null) {
+      return null;
+    }
+    String gt = byTrack.get(track);
+    return gt != null && !gt.isBlank() ? gt : null;
   }
 
   public void putLocus(String unitId, String chromosome, long start1Based, long end1Based) {

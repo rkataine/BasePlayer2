@@ -74,6 +74,7 @@ public final class GroupStatResultTable extends VBox {
   /** Annotation Samples column: count + Group… button. */
   private static final double COL_SAMPLES = 108;
   private static final double COL_DIR = 64;
+  private static final double COL_GT = 56;
   private static final double COL_P = 78;
   private static final double COL_Q = 78;
   private static final double COL_DELTA = 72;
@@ -113,7 +114,6 @@ public final class GroupStatResultTable extends VBox {
   private ComparisonUnit unitMode = ComparisonUnit.GENE;
   private AnalysisMode analysisMode = AnalysisMode.SIGNAL;
   private boolean annotationMode;
-  private boolean lohAnnotationMode;
   private boolean alleleCnAnnotationMode;
   /** Annotation or group-compare rows tagged Gain/Loss/LOH (gene::EVENT). */
   private boolean alleleCnEventMode;
@@ -207,7 +207,6 @@ public final class GroupStatResultTable extends VBox {
     analysisMode = result != null && result.mode() != null ? result.mode() : AnalysisMode.SIGNAL;
     boolean wasAnnotation = annotationMode;
     annotationMode = SignalAnnotator.isAnnotationResult(result);
-    lohAnnotationMode = annotationMode && SignalAnnotator.isLohAnnotation(result);
     alleleCnAnnotationMode = annotationMode && SignalEventDirection.resultHasAlleleCn(result);
     alleleCnEventMode = hasAlleleCnEventRows(result)
         || alleleCnAnnotationMode;
@@ -280,6 +279,11 @@ public final class GroupStatResultTable extends VBox {
       sortDirHeader.setManaged(alleleCnEventMode);
     }
     refreshSortHeaderLabels();
+  }
+
+  /** Sample-expand GT column when allele-CN annotation and the session toggle are on. */
+  private boolean showSampleGenotype() {
+    return alleleCnAnnotationMode && AnalysisSession.get().isShowAlleleCnGenotype();
   }
 
   private static boolean hasAlleleCnEventRows(GroupStatResult result) {
@@ -570,7 +574,9 @@ public final class GroupStatResultTable extends VBox {
       case DIR -> Comparator.comparingInt(e -> dirSortKey(
           SignalEventDirection.fromResultRow(currentResult, e.row)));
       case N -> Comparator.comparingInt(e ->
-          e.row.groups() == null ? 0 : e.row.groups().size());
+          annotationMode
+              ? SignalAnnotator.annotationEventCount(e.row)
+              : (e.row.groups() == null ? 0 : e.row.groups().size()));
       case CHANNEL -> Comparator.comparingDouble(e -> channelSortValue(e.row));
     };
     if (!sortAscending) {
@@ -774,6 +780,9 @@ public final class GroupStatResultTable extends VBox {
     gutter.setMaxWidth(GUTTER_WIDTH);
 
     row.getChildren().addAll(gutter, colSep(), headerLabel("Sample", 140));
+    if (showSampleGenotype()) {
+      row.getChildren().addAll(colSep(), headerLabel("GT", COL_GT));
+    }
     if (currentResult != null && currentResult.hasSignalChannels()) {
       for (SignalChannel ch : currentResult.signalChannels()) {
         row.getChildren().addAll(colSep(), headerLabel(ch.label(), COL_CHANNEL));
@@ -808,6 +817,12 @@ public final class GroupStatResultTable extends VBox {
 
     FeatureValueBundle bundle = AnalysisSession.get().getSignalBundle();
     SampleTrack track = resolveSampleTrack(group != null ? group.groupName() : null, bundle);
+    if (showSampleGenotype()) {
+      String gt = bundle != null && track != null ? bundle.genotype(unitId, track) : null;
+      row.getChildren().addAll(colSep(), metaLabel(
+          gt != null && !gt.isBlank() ? gt : "—",
+          COL_GT));
+    }
     if (currentResult != null && currentResult.hasSignalChannels()) {
       for (SignalChannel ch : currentResult.signalChannels()) {
         Double v = sampleChannelValue(bundle, unitId, track, ch.id(), group);
@@ -973,7 +988,7 @@ public final class GroupStatResultTable extends VBox {
     if (row.groups() != null) {
       SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
       for (GroupStatResult.GroupSummary g : row.groups()) {
-        if (g == null || g.groupName() == null || g.groupName().startsWith("Cohort (")) {
+        if (g == null || g.groupName() == null || SignalAnnotator.isCohortExpandSummary(g)) {
           continue;
         }
         SampleTrack track = resolveSampleTrack(g.groupName(), fallbackBundle);
@@ -1072,7 +1087,8 @@ public final class GroupStatResultTable extends VBox {
     kids.add(pos);
 
     if (annotationMode) {
-      int nSamples = row.groups() == null ? 0 : row.groups().size();
+      // True event count (Cohort.nTotal when slim); groups().size() is expand rows only.
+      int nSamples = SignalAnnotator.annotationEventCount(row);
       kids.add(colSep());
       kids.add(buildSamplesCell(nSamples, row));
       if (alleleCnEventMode) {
@@ -1171,18 +1187,15 @@ public final class GroupStatResultTable extends VBox {
   }
 
   private String annotationValueText(GroupStatResult.Row row) {
-    if (lohAnnotationMode) {
-      return SignalAnnotator.formatAnnotationValue(row, true);
-    }
     if (alleleCnAnnotationMode) {
       Double v = SignalAnnotator.annotationValue(row);
       return SignalValueType.ALLELE_CN.format(v == null ? Double.NaN : v);
     }
-    return SignalAnnotator.formatAnnotationValue(row, false);
+    return SignalAnnotator.formatAnnotationValue(row);
   }
 
   private boolean integerAnnotationValue() {
-    return lohAnnotationMode || alleleCnAnnotationMode;
+    return alleleCnAnnotationMode;
   }
 
   private static void applyDirectionRowTint(HBox box, SignalEventDirection dir) {
@@ -1450,18 +1463,13 @@ public final class GroupStatResultTable extends VBox {
     Label mean = metaLabel(
         group == null || Double.isNaN(group.mean())
             ? "—"
-            : (lohAnnotationMode && annotationMode
-                ? SignalAnnotator.formatLohSampleValue(group.mean())
-                : String.format(Locale.ROOT, "%.4g", group.mean())),
+            : String.format(Locale.ROOT, "%.4g", group.mean()),
         80);
-    Tooltip.install(mean, new Tooltip(
-        lohAnnotationMode && annotationMode ? "LOH in this sample" : meanTooltip));
+    Tooltip.install(mean, new Tooltip(meanTooltip));
     Label median = metaLabel(
         group == null || Double.isNaN(group.median())
             ? "—"
-            : (lohAnnotationMode && annotationMode
-                ? SignalAnnotator.formatLohSampleValue(group.median())
-                : String.format(Locale.ROOT, "%.4g", group.median())),
+            : String.format(Locale.ROOT, "%.4g", group.median()),
         80);
     Label hits = metaLabel(
         group != null ? group.nSignal() + "/" + group.nTotal() : "—",

@@ -30,7 +30,7 @@ class SignalEventDirectionTest {
 
   @Test
   void hemizygousZeroOneIsLoh() {
-    // Same as LohFromAlleleCn.binary() / aggregate band: minor lost, major remains.
+    // Same as AlleleCnEvent / aggregate band: minor lost, major remains.
     assertEquals(SignalEventDirection.LOH, SignalEventDirection.fromAlleleCn(0.0, 1.0));
   }
 

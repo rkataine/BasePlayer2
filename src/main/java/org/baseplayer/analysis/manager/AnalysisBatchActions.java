@@ -1,30 +1,38 @@
 package org.baseplayer.analysis.manager;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
 import org.baseplayer.io.VcfManager;
+import org.baseplayer.samples.SampleGroup;
+import org.baseplayer.samples.SampleTrack;
 import org.baseplayer.services.LoadingManager;
+import org.baseplayer.services.SampleRegistry;
+import org.baseplayer.services.ServiceRegistry;
 import org.baseplayer.services.ThreadRunner;
 import org.baseplayer.variant.ComparisonProgress;
+import org.baseplayer.analysis.allelecn.AlleleCnWriter;
+import org.baseplayer.analysis.allelecn.AlleleCnInterval;
+import org.baseplayer.analysis.signal.SignalDatasetCoordinator;
+import org.baseplayer.variant.AlleleCnRegionBuilder;
 import org.baseplayer.variant.VariantFilter;
 import org.baseplayer.variant.VariantList;
-import org.baseplayer.variant.VariantTypeVisuals;
-import org.baseplayer.variant.VcfVariantType;
-import org.baseplayer.variant.ui.components.AbstractNestedVariantTable.TableRow;
-import org.baseplayer.variant.ui.components.LohVariantTable;
 import org.baseplayer.variant.ui.components.VariantClassWorkspace;
 
-import javafx.scene.control.Alert;
+import org.baseplayer.components.AppDialog;
+
+import javafx.application.Platform;
 import javafx.util.Duration;
 
 /**
  * Filter apply, debounce, on-demand field reload, annotate-all / reload-filtered chromosome
- * batches (Point + Signal), and on-demand LOH calculation.
+ * batches (Point + Signal), and on-demand allele-CN calling.
  * Chromosome batches call {@link ControlAnnotationOrchestrator#afterChromosomeHook()} per list.
  */
 final class AnalysisBatchActions {
@@ -149,7 +157,7 @@ final class AnalysisBatchActions {
         }
 
         // Genotype roles (het/hom/present) use the same visible-chain filter path as
-        // AF/GQ/etc. LOH region calling is only via Calculate LOH — never on Apply.
+        // AF/GQ/etc.
         if (ctx.vcfManager != null) {
             ctx.vcfManager.setCurrentFilterForNextLoad(filter);
             ctx.vcfManager.applyFilter(filter);
@@ -274,6 +282,10 @@ final class AnalysisBatchActions {
         ctx.modeHost.refreshMutationAllChromosomesButtons();
         org.baseplayer.analysis.AllChromAction action =
             ctx.modeHost.allChromActionForActiveMutationMode();
+        if (action == org.baseplayer.analysis.AllChromAction.CALCULATE) {
+            calculateInheritanceAllChromosomes();
+            return;
+        }
         if (action == org.baseplayer.analysis.AllChromAction.DISCOVER
             || action == org.baseplayer.analysis.AllChromAction.COMPARE) {
             runMutationGenomewide(action);
@@ -520,90 +532,349 @@ final class AnalysisBatchActions {
         loadData.run();
     }
 
-    // ── LOH ───────────────────────────────────────────────────────────────────
+    // ── Inheritance calling (trio patterns + allele CN) ─────────────────────────────
 
-    private record LohCalculateResult(
-        VariantFilter filter,
-        List<TableRow> lohAll,
-        Map<VcfVariantType, List<TableRow>> lohByType) {}
+    private enum CalcScope { LOADED, ALL_CHROMS }
+
+    private InheritanceCallingPanel activeInheritancePanel() {
+        return ctx.modeHost.inheritancePanel(ctx.modeHost.activeMutationMode());
+    }
+
+    /** Info dialog + false when the active Inheritance panel cannot run yet. */
+    private boolean inheritanceReady(InheritanceCallingPanel panel) {
+        if (panel != null && panel.isReady()) {
+            return true;
+        }
+        showAlleleCnInfo(panel != null && panel.notReadyReason() != null
+            ? panel.notReadyReason()
+            : "Tag samples in the Inheritance tab first.");
+        return false;
+    }
+
+    /** Put the selected trio pattern's roles into both Sample Comparison panels (no apply). */
+    private void applyInheritanceRolesToComparison(InheritanceCallingPanel panel) {
+        for (VariantClassWorkspace ws : ctx.workspaces()) {
+            if (ws.comparison() != null) {
+                ws.comparison().applyTagRoles(panel.selectedPattern().roles());
+            }
+        }
+    }
 
     /**
-     * On-demand LOH region calling. Roles alone never build regions — only this action does.
+     * Inheritance tab Calculate (loaded chromosomes): allele CN writes tables; trio patterns
+     * push their roles into Sample Comparison and refresh the tables.
      */
-    void calculateLohRegions() {
+    void calculateInheritanceLoaded() {
+        InheritanceCallingPanel panel = activeInheritancePanel();
+        if (!inheritanceReady(panel)) {
+            return;
+        }
+        if (panel.selectedPattern().isAlleleCn()) {
+            calculateAlleleCn(CalcScope.LOADED);
+            return;
+        }
+        applyInheritanceRolesToComparison(panel);
+        scheduleImmediateFilterApply();
+    }
+
+    /** Inheritance panel "Calculate all chromosomes" (and toolbar when Inheritance is selected). */
+    void calculateInheritanceAll() {
+        calculateInheritanceAllChromosomes();
+    }
+
+    /** Inheritance tab "Calculate All Chromosomes". */
+    private void calculateInheritanceAllChromosomes() {
+        InheritanceCallingPanel panel = activeInheritancePanel();
+        if (!inheritanceReady(panel)) {
+            return;
+        }
+        if (panel.selectedPattern().isAlleleCn()) {
+            calculateAlleleCn(CalcScope.ALL_CHROMS);
+            return;
+        }
+        applyInheritanceRolesToComparison(panel);
+        runMutationGenomewide(org.baseplayer.analysis.AllChromAction.DISCOVER);
+    }
+
+    /**
+     * On-demand allele-CN calling from the Inheritance tab's Allele CN pattern. Emits
+     * allele-CN TABLE files per child track (ASCAT path), isolated per sample group.
+     * {@link CalcScope#LOADED} walks the cached chromosomes; {@link CalcScope#ALL_CHROMS}
+     * loads every reference chromosome (cache reuse, else temporary list) and writes once.
+     */
+    private void calculateAlleleCn(CalcScope scope) {
+        InheritanceCallingPanel panel = activeInheritancePanel();
         final VariantFilter filterSnapshot;
         try {
             filterSnapshot = ctx.buildFilterFromUI();
         } catch (RuntimeException ex) {
             return;
         }
-        if (filterSnapshot == null || !filterSnapshot.isLohMode()) {
-            showLohInfo("Set Parental/Marker = heterozygous and Child = homozygous, then try again.");
+        if (panel == null || filterSnapshot == null) {
             return;
         }
-        final List<VcfManager.CachedChromosomeVariants> snapshots =
-            ctx.sourceVariantLists != null ? new ArrayList<>(ctx.sourceVariantLists) : List.of();
-        if (snapshots.isEmpty()) {
-            showLohInfo("No cached chromosome variants to calculate LOH on.");
+        // Roles come from the Inheritance panel, never from Sample Comparison state.
+        panel.applyRolesToFilter(filterSnapshot);
+        if (!filterSnapshot.isAlleleCnMode()) {
+            showAlleleCnInfo("Tag a Child and a Parental/Marker track, then try again.");
             return;
         }
 
-        tables.trackTask(ThreadRunner.get().submit(
-            "Calculating LOH regions…",
-            () -> {
-                List<TableRow> lohAll = new ArrayList<>();
-                Map<VcfVariantType, List<TableRow>> lohByType = new EnumMap<>(VcfVariantType.class);
-                for (VcfVariantType type : LohVariantTable.TYPE_ORDER) {
-                    lohByType.put(type, new ArrayList<>());
+        final VcfManager vcf = ctx.vcfManager;
+        final List<String> chromosomes;
+        final Map<String, VariantList> loaded = new HashMap<>();
+        if (scope == CalcScope.ALL_CHROMS) {
+            if (vcf == null || !vcf.hasLoadedVcf()) {
+                showAlleleCnInfo("Load VCF samples first.");
+                return;
+            }
+            chromosomes = List.copyOf(ctx.referenceChromosomeOrder());
+        } else {
+            List<String> names = new ArrayList<>();
+            if (ctx.sourceVariantLists != null) {
+                for (VcfManager.CachedChromosomeVariants cached : ctx.sourceVariantLists) {
+                    names.add(cached.chromosome());
+                    loaded.put(cached.chromosome(), cached.variants());
                 }
-                int total = Math.max(1, snapshots.size());
-                ComparisonProgress progress = new ComparisonProgress(
-                    total,
-                    filterSnapshot.comparisonCohortSummary(),
-                    tables::updateTableRebuildProgress,
-                    (cur, tot) -> LoadingManager.get().setProgress(cur, tot));
-                int index = 0;
-                for (VcfManager.CachedChromosomeVariants cached : snapshots) {
-                    if (Thread.currentThread().isInterrupted()) {
-                        return null;
+            }
+            chromosomes = names;
+        }
+        if (chromosomes.isEmpty()) {
+            showAlleleCnInfo(scope == CalcScope.ALL_CHROMS
+                ? "No chromosomes available."
+                : "No cached chromosome variants to calculate allele CN on.");
+            return;
+        }
+
+        // busyGate owns the loading chrome; submitQuiet avoids a second popup entry.
+        ctx.busyGate.run("Calculating allele CN…", onDone -> {
+            ThreadRunner.RunnerTask task = ThreadRunner.get().submitQuiet(
+                "Calculating allele CN…",
+                () -> computeAlleleCn(scope, filterSnapshot, chromosomes, loaded),
+                result -> {
+                    onDone.run();
+                    if (result != null) {
+                        finishAlleleCn(result);
                     }
-                    index++;
-                    String chrom = cached.chromosome();
-                    VariantList variants = cached.variants();
-                    if (variants == null || variants.isEmpty()) {
-                        progress.beginChrom(index, chrom, 0);
-                        progress.finishChrom();
-                        continue;
-                    }
-                    progress.beginChrom(index, chrom, variants.size());
-                    variants.calculateLohRegions(filterSnapshot, progress);
-                    TableRebuildService.appendLohTableRows(
-                        chrom, variants, filterSnapshot, lohAll, lohByType);
-                    progress.finishChrom();
-                }
-                progress.done();
-                if (ctx.vcfManager != null) {
-                    ctx.vcfManager.unionSessionAvailableFilters(
-                        VariantTypeVisuals.lohRegionTypes(), null);
-                }
-                return new LohCalculateResult(filterSnapshot, lohAll, lohByType);
-            },
-            result -> {
-                tables.trackTask(null);
-                if (result != null) {
-                    tables.applyLohCalculateResult(result.filter(), result.lohAll(), result.lohByType());
-                }
-            }));
+                });
+            task.onCancel(() -> Platform.runLater(onDone));
+        });
     }
 
-    private void showLohInfo(String message) {
-        Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.setTitle("Calculate LOH");
-        alert.setHeaderText(null);
-        alert.setContentText(message);
-        if (ctx.stage != null) {
-            alert.initOwner(ctx.stage);
+    /** Worker: build intervals per chromosome and group pool, write one table per child track. */
+    private AlleleCnCalcResult computeAlleleCn(
+            CalcScope scope,
+            VariantFilter filterSnapshot,
+            List<String> chromosomes,
+            Map<String, VariantList> loaded) {
+        SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+        List<SampleTrack> allTracks = registry.getSampleTracks();
+        Set<Integer> allHet = filterSnapshot.getAlleleCnHetTrackIndices();
+        Set<Integer> allHom = filterSnapshot.getAlleleCnHomTrackIndices();
+        if (allHet.isEmpty() || allHom.isEmpty()) {
+            return AlleleCnCalcResult.message("No Parental/Marker (het) and Child (hom) tracks found.");
         }
-        alert.showAndWait();
+
+        List<Set<Integer>> hetPools = new ArrayList<>();
+        List<Set<Integer>> homPools = new ArrayList<>();
+        buildAlleleCnTrackPools(registry, allTracks, allHet, allHom, hetPools, homPools);
+        if (hetPools.isEmpty()) {
+            return AlleleCnCalcResult.message(
+                "No sample group contains both Parental/Marker and Child roles.");
+        }
+
+        int gapBp = filterSnapshot.alleleCnGapBp();
+        Map<Integer, List<AlleleCnInterval>> byTrack = new HashMap<>();
+        int total = Math.max(1, chromosomes.size() * hetPools.size());
+        ComparisonProgress progress = new ComparisonProgress(
+            total,
+            filterSnapshot.comparisonCohortSummary(),
+            tables::updateTableRebuildProgress,
+            (cur, tot) -> LoadingManager.get().setProgress(cur, tot));
+        List<String> warnings = new ArrayList<>();
+        int step = 0;
+        for (String chrom : chromosomes) {
+            if (Thread.currentThread().isInterrupted()) {
+                return null;
+            }
+            // Stream genotypes only (no gene annotate, not cached). Keep AlleleCnIntervals.
+            VariantList variants = scope == CalcScope.ALL_CHROMS
+                ? ctx.vcfManager.prepareChromosomeForAlleleCnCalling(
+                    chrom, filterSnapshot, warnings).list()
+                : loaded.get(chrom);
+            for (int pool = 0; pool < hetPools.size(); pool++) {
+                step++;
+                if (variants == null || variants.isEmpty() || variants.getFirst() == null) {
+                    progress.beginChrom(step, chrom, 0);
+                    progress.finishChrom();
+                    continue;
+                }
+                progress.beginChrom(step, chrom, variants.size());
+                List<AlleleCnInterval> built = AlleleCnRegionBuilder.buildIntervals(
+                    chrom,
+                    variants.getFirst(),
+                    filterSnapshot,
+                    hetPools.get(pool),
+                    homPools.get(pool),
+                    gapBp,
+                    progress);
+                for (AlleleCnInterval iv : built) {
+                    byTrack.computeIfAbsent(iv.trackIndex(), k -> new ArrayList<>()).add(iv);
+                }
+                progress.finishChrom();
+            }
+        }
+        progress.done();
+
+        // Write files off FX; attach on the FX thread in finishAlleleCn.
+        List<AlleleCnAttach> attaches = new ArrayList<>();
+        List<String> errors = new ArrayList<>();
+        for (Map.Entry<Integer, List<AlleleCnInterval>> e : byTrack.entrySet()) {
+            if (Thread.currentThread().isInterrupted()) {
+                return null;
+            }
+            int trackIndex = e.getKey();
+            if (trackIndex < 0 || trackIndex >= allTracks.size()) {
+                continue;
+            }
+            SampleTrack track = allTracks.get(trackIndex);
+            if (track == null) {
+                continue;
+            }
+            try {
+                Path path = AlleleCnWriter.writeToProject(track, e.getValue());
+                attaches.add(new AlleleCnAttach(track, path));
+            } catch (Exception ex) {
+                errors.add(track.getDisplayName() + ": " + ex.getMessage());
+            }
+        }
+        if (attaches.isEmpty()) {
+            if (!errors.isEmpty()) {
+                return AlleleCnCalcResult.message("Allele-CN write failed:\n" + String.join("\n", errors));
+            }
+            return AlleleCnCalcResult.message("No allele-CN segments found for Child tracks.");
+        }
+        String msg = "Wrote " + attaches.size() + " allele-CN table"
+            + (attaches.size() == 1 ? "" : "s")
+            + " (nMinor=0, nMajor=2, genotype AA/BB/?). Signal lists genes across all chromosomes.";
+        if (!warnings.isEmpty()) {
+            msg += "\n\nSkipped / warnings:\n" + String.join("\n", warnings);
+        }
+        if (!errors.isEmpty()) {
+            msg += "\n\nSome tracks failed:\n" + String.join("\n", errors);
+        }
+        return new AlleleCnCalcResult(msg, attaches);
+    }
+
+    /** FX: attach tables, open Signal, annotate all chroms. Does not change sample visibility. */
+    private void finishAlleleCn(AlleleCnCalcResult result) {
+        List<SampleTrack> attached = new ArrayList<>();
+        List<Path> paths = new ArrayList<>();
+        for (AlleleCnAttach attach : result.attaches()) {
+            try {
+                AlleleCnWriter.attachQuiet(attach.track(), attach.path());
+                attached.add(attach.track());
+                paths.add(attach.path());
+            } catch (Exception ex) {
+                // Keep attaching remaining tracks.
+                System.err.println("Allele-CN attach failed: " + ex.getMessage());
+            }
+        }
+        if (!attached.isEmpty()) {
+            String datasetId = SignalDatasetCoordinator
+                .registerOpenedSilent(attached, paths, null).orElse(null);
+            SignalDatasetCoordinator.openAnalysisForDataset(datasetId);
+            // Allele-CN tables are genome-wide files — gene list must cover all chroms.
+            Platform.runLater(() -> {
+                if (ctx.modeHost != null && ctx.modeHost.signalWorkspace() != null) {
+                    ctx.modeHost.signalWorkspace().annotateAllChromosomes();
+                }
+            });
+        }
+        if (result.message() != null && !result.message().isBlank()) {
+            showAlleleCnInfo(result.message());
+        }
+    }
+
+    private record AlleleCnAttach(SampleTrack track, Path path) {}
+
+    private record AlleleCnCalcResult(String message, List<AlleleCnAttach> attaches) {
+        static AlleleCnCalcResult message(String message) {
+            return new AlleleCnCalcResult(message, List.of());
+        }
+    }
+
+    /**
+     * One het/hom track-index pool per included {@link SampleGroup} that has both roles;
+     * plus an ungrouped pool for het/hom-role tracks in no group.
+     */
+    private static void buildAlleleCnTrackPools(
+            SampleRegistry registry,
+            List<SampleTrack> allTracks,
+            Set<Integer> allHet,
+            Set<Integer> allHom,
+            List<Set<Integer>> hetPools,
+            List<Set<Integer>> homPools) {
+        Set<Integer> assignedHom = new HashSet<>();
+        Set<Integer> assignedHet = new HashSet<>();
+        List<SampleGroup> groups = registry.getSampleGroups();
+        if (groups != null) {
+            for (SampleGroup group : groups) {
+                if (group == null || !group.isIncludedInProject()) {
+                    continue;
+                }
+                Set<Integer> het = new HashSet<>();
+                Set<Integer> hom = new HashSet<>();
+                for (SampleTrack track : registry.getTracksInGroup(group.getId())) {
+                    if (track == null) {
+                        continue;
+                    }
+                    int idx = track.getRegistryIndex();
+                    if (idx < 0) {
+                        idx = allTracks.indexOf(track);
+                    }
+                    if (idx < 0) {
+                        continue;
+                    }
+                    if (allHet.contains(idx)) {
+                        het.add(idx);
+                    }
+                    if (allHom.contains(idx)) {
+                        hom.add(idx);
+                    }
+                }
+                if (!het.isEmpty() && !hom.isEmpty()) {
+                    hetPools.add(het);
+                    homPools.add(hom);
+                    assignedHet.addAll(het);
+                    assignedHom.addAll(hom);
+                }
+            }
+        }
+        Set<Integer> ungroupedHet = new HashSet<>();
+        Set<Integer> ungroupedHom = new HashSet<>();
+        for (Integer idx : allHet) {
+            if (idx != null && !assignedHet.contains(idx)) {
+                ungroupedHet.add(idx);
+            }
+        }
+        for (Integer idx : allHom) {
+            if (idx != null && !assignedHom.contains(idx)) {
+                ungroupedHom.add(idx);
+            }
+        }
+        if (!ungroupedHet.isEmpty() && !ungroupedHom.isEmpty()) {
+            hetPools.add(ungroupedHet);
+            homPools.add(ungroupedHom);
+        }
+        // Fallback: no groups at all — use global role sets.
+        if (hetPools.isEmpty() && !allHet.isEmpty() && !allHom.isEmpty()) {
+            hetPools.add(Set.copyOf(allHet));
+            homPools.add(Set.copyOf(allHom));
+        }
+    }
+
+    private void showAlleleCnInfo(String message) {
+        AppDialog.info(ctx.stage, "Inheritance calling", null, message);
     }
 }

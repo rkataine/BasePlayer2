@@ -192,7 +192,7 @@ class AnalysisLongTsvExportTest {
   }
 
   @Test
-  void signalAnnotationExportListsFilteredLohGenes() throws IOException {
+  void signalAnnotationExportListsFilteredGenes() throws IOException {
     SampleTrack a = new SampleTrack("A");
     SampleTrack b = new SampleTrack("B");
     FeatureValueMatrix matrix = new FeatureValueMatrix();
@@ -205,22 +205,83 @@ class AnalysisLongTsvExportTest {
         AnalysisMode.SIGNAL,
         matrix,
         List.of(a, b),
-        org.baseplayer.analysis.signal.SignalValueThresholds.defaultsFor(
-            org.baseplayer.analysis.signal.SignalValueKind.TABLE_LOH),
-        "Signal TABLE_LOH / MEAN");
+        new org.baseplayer.analysis.signal.SignalValueThresholds(),
+        "Signal TABLE_VALUES / MEAN");
     AnalysisSession.get().putAnnotation(
         AnalysisMode.SIGNAL, annotated, matrix,
-        org.baseplayer.analysis.signal.SignalValueThresholds.defaultsFor(
-            org.baseplayer.analysis.signal.SignalValueKind.TABLE_LOH));
+        new org.baseplayer.analysis.signal.SignalValueThresholds());
 
     StringWriter w = new StringWriter();
     AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
     String text = w.toString();
     assertTrue(text.startsWith(
-        "feature\tgene_name\tchrom\tstart\tend\tvalue\tn_signal\tsamples\tdirection\n"));
-    assertTrue(text.contains("SHARED\tSHARED\tchr1\t100\t200\t"));
+        "gene_name\tchrom\tstart\tend\tvalue\tn_signal\tsamples\tdirection\n"));
+    assertTrue(text.contains("SHARED\tchr1\t100\t200\t"));
     assertTrue(text.contains("\t2\t"));
     assertTrue(
         AnalysisExportService.availableKinds().contains(AnalysisExportKind.SIGNAL_ANNOTATION));
+  }
+
+  @Test
+  void signalAnnotationExportNSignalUsesFullEventCountNotSlimExpand() throws IOException {
+    SignalChannel minor = new SignalChannel(
+        "minor", "Minor", SignalValueType.ALLELE_CN, MappedTableColumnRole.MINOR_CN,
+        SignalValueThresholds.defaultsFor(SignalValueType.ALLELE_CN));
+    SignalChannel major = new SignalChannel(
+        "major", "Major", SignalValueType.ALLELE_CN, MappedTableColumnRole.MAJOR_CN,
+        SignalValueThresholds.defaultsFor(SignalValueType.ALLELE_CN));
+    FeatureValueBundle bundle = new FeatureValueBundle(List.of(minor, major));
+    // Above SignalAnnotator.MAX_EXPAND_SAMPLES (20) so slim Cohort+topK applies.
+    int n = 35;
+    List<SampleTrack> tracks = new java.util.ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      SampleTrack t = new SampleTrack("s" + i);
+      tracks.add(t);
+      bundle.putLocus("TP53", "17", 100, 200);
+      bundle.put("minor", "TP53", t, 0.0);
+      bundle.put("major", "TP53", t, 1.0);
+    }
+
+    GroupStatResult annotated = org.baseplayer.analysis.signal.SignalAnnotator.annotateBundle(
+        AnalysisMode.SIGNAL, bundle, List.of(minor, major), tracks, "Allele-CN");
+    assertEquals(21, annotated.rows().get(0).groups().size(), "Cohort + top 20 expand");
+    assertEquals(n, org.baseplayer.analysis.signal.SignalAnnotator.annotationEventCount(
+        annotated.rows().get(0)));
+    AnalysisSession.get().putAnnotation(
+        AnalysisMode.SIGNAL, annotated, bundle.primaryMatrix(), null, bundle);
+
+    StringWriter w = new StringWriter();
+    AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
+    String text = w.toString();
+    // n_signal must be full deviant count, not 20 (slim) or 21 (cohort+slim).
+    assertTrue(text.contains("\t" + n + "\t"), text);
+  }
+
+  @Test
+  void signalAnnotationExportUsesChannelColumnsForAlleleCn() throws IOException {
+    SampleTrack a = new SampleTrack("A");
+    SignalChannel minor = new SignalChannel(
+        "minor", "Minor", SignalValueType.ALLELE_CN, MappedTableColumnRole.MINOR_CN,
+        SignalValueThresholds.defaultsFor(SignalValueType.ALLELE_CN));
+    SignalChannel major = new SignalChannel(
+        "major", "Major", SignalValueType.ALLELE_CN, MappedTableColumnRole.MAJOR_CN,
+        SignalValueThresholds.defaultsFor(SignalValueType.ALLELE_CN));
+    FeatureValueBundle bundle = new FeatureValueBundle(List.of(minor, major));
+    bundle.putLocus("TP53", "17", 100, 200);
+    bundle.put("minor", "TP53", a, 0.0);
+    bundle.put("major", "TP53", a, 2.0);
+
+    GroupStatResult annotated = org.baseplayer.analysis.signal.SignalAnnotator.annotateBundle(
+        AnalysisMode.SIGNAL, bundle, List.of(minor, major), List.of(a), "Allele-CN");
+    AnalysisSession.get().putAnnotation(
+        AnalysisMode.SIGNAL, annotated, bundle.primaryMatrix(), null, bundle);
+
+    StringWriter w = new StringWriter();
+    AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
+    String text = w.toString();
+    assertTrue(text.startsWith(
+        "gene_name\tchrom\tstart\tend\tMinor\tMajor\tn_signal\tsamples\tdirection\n"));
+    assertFalse(text.startsWith("feature\t"));
+    assertTrue(text.contains("TP53\t17\t100\t200\t0\t2\t"));
   }
 }

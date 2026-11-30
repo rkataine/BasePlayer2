@@ -26,7 +26,7 @@ public class VariantNode {
     public final VcfVariantType type;
 
     private List<SampleCall> samples;     // null until first sample added
-    /** Lazy trackIndex → call; null when dirty. Avoids O(S) scans in LOH hot paths. */
+    /** Lazy trackIndex → call; null when dirty. Avoids O(S) scans in comparison hot paths. */
     private SampleCall[] byTrackIndex;
 
     /**
@@ -327,8 +327,8 @@ public class VariantNode {
     /**
      * Mark a sample as present. When {@link SampleCall#sample} is set, identity is per
      * VCF/BAM file so multiple VCFs on one track keep separate calls; otherwise falls
-     * back to track identity (legacy / LOH).
-     * Synchronized: LOH AA synthesis and filter rebuilds can run on different threads.
+     * back to track identity (legacy).
+     * Synchronized: sample synthesis and filter rebuilds can run on different threads.
      */
     public synchronized void addSample(SampleCall call) {
         if (call == null || call.getTrack() == null) {
@@ -380,7 +380,7 @@ public class VariantNode {
 
     /**
      * Snapshot of sample calls. Safe to iterate while another thread synthesizes
-     * LOH AA calls or merges alleles into this node.
+     * implied calls or merges alleles into this node.
      */
     public synchronized List<SampleCall> getSamples() {
         if (samples == null || samples.isEmpty()) {
@@ -598,26 +598,6 @@ public class VariantNode {
     /** True if the call carries the ALT (het or homozygous ALT), not HomRef/NA. */
     public boolean isAltCarrier(SampleCall call) {
         return call != null && (isHeterozygous(call) || isHomozygousAlt(call));
-    }
-
-    /**
-     * LOH allele class relative to this site's REF/ALT.
-     * {@code AA}=hom-ref, {@code AB}=het, {@code BB}=hom-alt; null if unusable.
-     */
-    public String lohAlleleClass(SampleCall call) {
-        if (call == null) {
-            return null;
-        }
-        if (isHomozygousRef(call)) {
-            return "AA";
-        }
-        if (isHeterozygous(call)) {
-            return "AB";
-        }
-        if (isHomozygousAlt(call)) {
-            return "BB";
-        }
-        return null;
     }
 
     /**

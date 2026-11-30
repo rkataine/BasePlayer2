@@ -38,17 +38,8 @@ public enum VcfVariantType {
     COMPLEX,
 
     /**
-     * Synthetic LOH region — homozygous REF (AA) run.
-     * Appended after {@link #COMPLEX} so on-disk variant-cache ordinals stay stable.
-     */
-    LOH_AA,
-
-    /** Synthetic LOH region — homozygous ALT (BB) run */
-    LOH_BB,
-
-    /**
      * Copy-number segment ({@code <CNV>} / {@code SVTYPE=CNV}) when gain/loss/neutral
-     * cannot be determined. Appended after LOH so cache ordinals stay stable.
+     * cannot be determined.
      */
     SV_CNV,
 

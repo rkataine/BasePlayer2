@@ -235,6 +235,12 @@ public final class MappedTableReader {
     Double major = parseOptionalDouble(cell(cols, mapping.indexOf(MappedTableColumnRole.MAJOR_CN)));
     Double total = parseOptionalDouble(cell(cols, mapping.indexOf(MappedTableColumnRole.TOTAL_CN)));
     Double score = parseOptionalDouble(cell(cols, mapping.indexOf(MappedTableColumnRole.SCORE)));
+    String genotype = cell(cols, mapping.indexOf(MappedTableColumnRole.GENOTYPE));
+    if (genotype != null && genotype.isBlank()) {
+      genotype = null;
+    } else if (genotype != null) {
+      genotype = genotype.trim();
+    }
     return new MappedTableRow(
         ChromosomeNames.strip(chrom.trim()),
         start,
@@ -244,7 +250,8 @@ public final class MappedTableReader {
         minor,
         major,
         total,
-        score);
+        score,
+        genotype);
   }
 
   private static String nextNonComment(BufferedReader reader) throws IOException {

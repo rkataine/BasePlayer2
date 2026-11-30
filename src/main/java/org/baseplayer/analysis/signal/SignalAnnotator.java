@@ -291,6 +291,26 @@ public final class SignalAnnotator {
       summaries.add(GroupStatEngine.summarizeGroup(-1, name, Math.max(1, nObs), nObs, one));
       return summaries;
     }
+    // Match single-matrix annotate: keep expand interactive when many samples pass.
+    if (tracks.size() > MAX_EXPAND_SAMPLES) {
+      List<Double> cohortVals = primary.valuesFor(unitId, tracks);
+      int nObs = primary.observedCount(unitId, tracks);
+      summaries.add(GroupStatEngine.summarizeGroup(
+          -1,
+          "Cohort (" + tracks.size() + " samples)",
+          tracks.size(),
+          nObs,
+          cohortVals));
+      List<SampleTrack> top = topExtremeTracks(primary, unitId, tracks, MAX_EXPAND_SAMPLES);
+      for (int i = 0; i < top.size(); i++) {
+        SampleTrack track = top.get(i);
+        List<Double> one = primary.valuesFor(unitId, List.of(track));
+        int obs = primary.observedCount(unitId, List.of(track));
+        String name = track.getDisplayName() != null ? track.getDisplayName() : "Sample " + (i + 1);
+        summaries.add(GroupStatEngine.summarizeGroup(i, name, 1, obs, one));
+      }
+      return summaries;
+    }
     for (int i = 0; i < tracks.size(); i++) {
       SampleTrack track = tracks.get(i);
       List<Double> one = primary.valuesFor(unitId, List.of(track));
@@ -592,13 +612,55 @@ public final class SignalAnnotator {
     return result != null && result.groupIds().isEmpty();
   }
 
-  /** True when annotation used allele-CN LOH scores ({@link SignalValueKind#TABLE_LOH}). */
-  public static boolean isLohAnnotation(GroupStatResult result) {
-    if (result == null) {
-      return false;
+  /**
+   * Expand-only cohort rollup placed first when {@link #MAX_EXPAND_SAMPLES} slim applies.
+   * Not a real sample; {@link GroupStatResult.GroupSummary#nTotal()} holds the true event count.
+   */
+  public static boolean isCohortExpandSummary(GroupStatResult.GroupSummary g) {
+    return g != null
+        && g.groupName() != null
+        && g.groupName().startsWith("Cohort");
+  }
+
+  /**
+   * True sample-event count for an annotation row.
+   * Slim expand keeps Cohort + top-{@link #MAX_EXPAND_SAMPLES} in {@link GroupStatResult.Row#groups()};
+   * do not use {@code groups().size()} (that is 1+K ≈ 21). Prefer Cohort {@code nTotal}
+   * (= {@code deviantTracks.size()} before slim); otherwise count non-cohort expand rows.
+   */
+  public static int annotationEventCount(GroupStatResult.Row row) {
+    if (row == null || row.groups() == null || row.groups().isEmpty()) {
+      return 0;
     }
-    String strip = result.methodStrip();
-    return strip != null && strip.contains(SignalValueKind.TABLE_LOH.name());
+    GroupStatResult.GroupSummary first = row.groups().get(0);
+    if (isCohortExpandSummary(first)) {
+      return Math.max(0, first.nTotal());
+    }
+    int n = 0;
+    for (GroupStatResult.GroupSummary g : row.groups()) {
+      if (g != null && !isCohortExpandSummary(g)) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /**
+   * Sample names from slim expand rows (excludes Cohort). Incomplete when slimmed —
+   * prefer {@link #deviantTracksForUnit} / live bundle for export and Group….
+   */
+  public static List<String> annotationExpandSampleNames(GroupStatResult.Row row) {
+    if (row == null || row.groups() == null || row.groups().isEmpty()) {
+      return List.of();
+    }
+    List<String> names = new ArrayList<>();
+    for (GroupStatResult.GroupSummary g : row.groups()) {
+      if (g == null || g.groupName() == null || isCohortExpandSummary(g)) {
+        continue;
+      }
+      names.add(g.groupName());
+    }
+    return names;
   }
 
   /** Display value for an annotation row (effect field holds the mean). */
@@ -612,6 +674,11 @@ public final class SignalAnnotator {
     if (row.groups() == null || row.groups().isEmpty()) {
       return null;
     }
+    // Slim expand: Cohort mean is the true cohort value; do not average with top-K.
+    GroupStatResult.GroupSummary first = row.groups().get(0);
+    if (isCohortExpandSummary(first) && Double.isFinite(first.mean())) {
+      return first.mean();
+    }
     double sum = 0;
     int n = 0;
     for (GroupStatResult.GroupSummary g : row.groups()) {
@@ -623,56 +690,13 @@ public final class SignalAnnotator {
     return n > 0 ? sum / n : null;
   }
 
-  /**
-   * Human-readable Value cell: {@code LOH} / {@code k/n LOH} for LOH annotation,
-   * otherwise a compact decimal.
-   */
-  public static String formatAnnotationValue(GroupStatResult.Row row, boolean loh) {
-    if (!loh) {
-      Double v = annotationValue(row);
-      if (v == null || !Double.isFinite(v)) {
-        return "—";
-      }
-      return String.format(Locale.ROOT, "%.4g", v);
-    }
-    return formatLohHits(row);
-  }
-
-  /** Per-sample / expanded-row LOH label. */
-  public static String formatLohSampleValue(double mean) {
-    if (!Double.isFinite(mean)) {
+  /** Human-readable Value cell: compact decimal. */
+  public static String formatAnnotationValue(GroupStatResult.Row row) {
+    Double v = annotationValue(row);
+    if (v == null || !Double.isFinite(v)) {
       return "—";
     }
-    return mean > 0.0 ? "LOH" : "—";
-  }
-
-  /**
-   * Single-sample → {@code LOH}; multi-sample → {@code k/n LOH}
-   * (samples with LOH / samples).
-   */
-  public static String formatLohHits(GroupStatResult.Row row) {
-    if (row == null || row.groups() == null || row.groups().isEmpty()) {
-      Double v = annotationValue(row);
-      return v != null && Double.isFinite(v) && v > 0.0 ? "LOH" : "—";
-    }
-    int k = 0;
-    int n = 0;
-    for (GroupStatResult.GroupSummary g : row.groups()) {
-      if (g == null) {
-        continue;
-      }
-      n++;
-      if (Double.isFinite(g.mean()) && g.mean() > 0.0) {
-        k++;
-      }
-    }
-    if (n <= 0) {
-      return "—";
-    }
-    if (n == 1) {
-      return k > 0 ? "LOH" : "—";
-    }
-    return String.format(Locale.ROOT, "%d/%d LOH", k, n);
+    return String.format(Locale.ROOT, "%.4g", v);
   }
 
   private static double rankAcrossChannels(
@@ -702,8 +726,8 @@ public final class SignalAnnotator {
 
   private static String formatThr(SignalValueThresholds thr) {
     StringBuilder sb = new StringBuilder();
-    if (thr.isLohOnly()) {
-      sb.append("LOH-only");
+    if (thr.isPositiveOnly()) {
+      sb.append("hits only");
     }
     if (thr.isEnabled()) {
       if (thr.getMinValue() != null) {
@@ -725,7 +749,7 @@ public final class SignalAnnotator {
         sb.append("|v−").append(formatNum(thr.getMiddle()))
             .append("|≥").append(formatNum(thr.getMinAbsFromMiddle()));
       }
-      if (sb.length() == 0 || "LOH-only".contentEquals(sb)) {
+      if (sb.length() == 0 || "hits only".contentEquals(sb)) {
         if (sb.length() > 0) {
           sb.append(' ');
         }

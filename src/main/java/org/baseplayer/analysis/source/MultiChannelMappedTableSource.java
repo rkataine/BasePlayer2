@@ -141,6 +141,22 @@ public final class MultiChannelMappedTableSource implements ValueSource {
     return firstPayloadTable(track) != null;
   }
 
+  /** True when the track has an opened table with minor+major allele-CN columns. */
+  public static boolean trackHasAlleleCn(SampleTrack track) {
+    if (track == null) {
+      return false;
+    }
+    for (Sample sample : track.getSamples()) {
+      if (sample != null
+          && sample.getDataType() == Sample.DataType.TABLE
+          && sample.getMappedTable() != null
+          && sample.getMappedTable().hasAlleleCn()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Gene-matrix / Salmon path: unit ids already on shared loci — no row materialization.
    * @return number of genes written for this track
@@ -341,6 +357,10 @@ public final class MultiChannelMappedTableSource implements ValueSource {
       }
       if (!wrote) {
         continue;
+      }
+      String genotype = row.genotype();
+      if (genotype != null && !genotype.isBlank()) {
+        bundle.putGenotype(e.getKey(), track, genotype);
       }
       geneCount++;
       Gene gene = geneMeta.get(e.getKey());

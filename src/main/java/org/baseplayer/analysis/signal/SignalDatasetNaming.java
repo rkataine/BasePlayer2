@@ -60,15 +60,9 @@ public final class SignalDatasetNaming {
       if (allAlleleCn) {
         return Optional.of("Allele CN");
       }
-      if (kind == SignalValueKind.TABLE_LOH) {
-        return Optional.of("LOH");
-      }
       if (allMethyl || kind == SignalValueKind.BAM_METHYL) {
         return Optional.of("Methylation");
       }
-    }
-    if (kind == SignalValueKind.TABLE_LOH) {
-      return Optional.of("LOH");
     }
     if (kind == SignalValueKind.BAM_METHYL) {
       return Optional.of("Methylation");
@@ -117,18 +111,9 @@ public final class SignalDatasetNaming {
       return SignalValueKind.TABLE_VALUES;
     }
     List<SignalChannel> channels = channelsFromTracks(tracks);
-    boolean alleleCn = tracks.stream().anyMatch(
-        org.baseplayer.analysis.source.AlleleCnLohValueSource::trackHasAlleleCn);
     // Allele-CN Minor+Major → multi-channel TABLE_VALUES (Gain/Loss/LOH + type filters).
-    // Channel-less allele-CN falls back to legacy TABLE_LOH gene-score path.
-    if (alleleCn && SignalChannels.isAlleleCnOnly(channels)) {
-      return SignalValueKind.TABLE_VALUES;
-    }
     if (!channels.isEmpty()) {
       return SignalValueKind.TABLE_VALUES;
-    }
-    if (alleleCn) {
-      return SignalValueKind.TABLE_LOH;
     }
     if (tracks.stream().anyMatch(
         org.baseplayer.analysis.source.MappedTableValueSource::trackHasValueTable)) {

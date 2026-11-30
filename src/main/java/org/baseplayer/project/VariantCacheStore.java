@@ -45,8 +45,8 @@ import com.google.gson.GsonBuilder;
  */
 public final class VariantCacheStore {
 
-  /** v5: per-node control AF + list-level control VCF source path. */
-  public static final int SCHEMA_VERSION = 6;
+  /** v7: LOH_AA/LOH_BB enum values removed (ordinals shifted). v5: per-node control AF + list-level control VCF source path. */
+  public static final int SCHEMA_VERSION = 7;
   private static final int MAGIC = 0x42505631; // "BPV1"
   private static final int MATE_MAGIC = 0x42504D31; // "BPM1"
   private static final int MATE_SCHEMA_VERSION = 1;

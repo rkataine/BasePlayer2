@@ -3,17 +3,28 @@ package org.baseplayer.analysis.groupstat;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
+import org.baseplayer.analysis.export.AnalysisLongTsvExport;
+import org.baseplayer.analysis.export.GroupExcelSheets;
+import org.baseplayer.analysis.grid.FeatureValueBundle;
+import org.baseplayer.analysis.grid.FeatureValueMatrix;
 import org.baseplayer.io.VariantTableExcelWriter;
 import org.baseplayer.io.VariantTableExcelWriter.SheetSource;
 import org.baseplayer.analysis.AnalysisMode;
 import org.baseplayer.analysis.AnalysisSession;
 import org.baseplayer.analysis.ThresholdFilter;
+import org.baseplayer.analysis.signal.SignalAnnotator;
+import org.baseplayer.analysis.signal.SignalChannel;
+import org.baseplayer.analysis.signal.SignalEventDirection;
+import org.baseplayer.analysis.signal.SignalValueType;
+import org.baseplayer.samples.SampleTrack;
 
 /** Wide Excel export for {@link GroupStatResult} (all multiomics modes). */
 public final class GroupStatExcelExport {
@@ -96,13 +107,14 @@ public final class GroupStatExcelExport {
     return List.of(results, method);
   }
 
-  /** All non-empty analysis modes currently in the session. */
+  /** All non-empty analysis modes currently in the session (legacy multi-mode dump). */
   public static List<SheetSource> sheetSourcesFromSession() {
     return sheetSourcesFromSession(AnalysisSession.get());
   }
 
   /**
    * Sheets for every non-empty mode result plus the Signal annotation listing when present.
+   * Prefer {@link #activeAnalysisSheets(AnalysisSession)} for the Signal Excel button.
    */
   public static List<SheetSource> sheetSourcesFromSession(AnalysisSession session) {
     List<SheetSource> out = new ArrayList<>();
@@ -124,20 +136,344 @@ public final class GroupStatExcelExport {
     if (annotation != null
         && annotation.rows() != null
         && !annotation.rows().isEmpty()) {
-      // Prefer a stable sheet name; sheetSources() would label by mode (often SIGNAL).
-      List<SheetSource> annSheets = sheetSources(annotation);
-      if (!annSheets.isEmpty()) {
-        SheetSource results = rename(annSheets.get(0), uniqueName("Signals - annotation", used));
-        used.add(results.name().toLowerCase(Locale.ROOT));
-        out.add(results);
-        if (annSheets.size() > 1) {
-          SheetSource method = rename(annSheets.get(1), uniqueName("Signals method", used));
-          used.add(method.name().toLowerCase(Locale.ROOT));
-          out.add(method);
-        }
-      }
+      out.addAll(annotationListingSheets(annotation, used));
     }
     return out;
+  }
+
+  /**
+   * One workbook for the current Signal analysis: annotation listing when present (group → sheet),
+   * otherwise the active SIGNAL comparison result.
+   */
+  public static List<SheetSource> activeAnalysisSheets(AnalysisSession session) {
+    if (session == null) {
+      return List.of();
+    }
+    Set<String> used = new LinkedHashSet<>();
+    GroupStatResult annotation = session.getAnnotationResult();
+    if (annotation != null && annotation.rows() != null && !annotation.rows().isEmpty()) {
+      return annotationListingSheets(annotation, used);
+    }
+    GroupStatResult comparison = session.getFilteredResult(AnalysisMode.SIGNAL);
+    if (comparison == null || comparison.rows() == null || comparison.rows().isEmpty()) {
+      comparison = session.getResult(AnalysisMode.SIGNAL);
+    }
+    if (comparison == null || comparison.rows() == null || comparison.rows().isEmpty()) {
+      return List.of();
+    }
+    return sheetSources(comparison);
+  }
+
+  /**
+   * Cheap emptiness check for UI enablement — does <strong>not</strong> build sheet cells.
+   * Prefer this over {@link #activeAnalysisSheets} on the FX thread.
+   */
+  public static boolean hasActiveAnalysisSheets(AnalysisSession session) {
+    if (session == null) {
+      return false;
+    }
+    GroupStatResult annotation = session.getAnnotationResult();
+    if (annotation != null && annotation.rows() != null && !annotation.rows().isEmpty()) {
+      return true;
+    }
+    GroupStatResult comparison = session.getFilteredResult(AnalysisMode.SIGNAL);
+    if (comparison == null || comparison.rows() == null || comparison.rows().isEmpty()) {
+      comparison = session.getResult(AnalysisMode.SIGNAL);
+    }
+    return comparison != null && comparison.rows() != null && !comparison.rows().isEmpty();
+  }
+
+  /** Annotation rows: one sheet per included SampleGroup, or a single Results sheet. */
+  public static List<SheetSource> annotationListingSheets(
+      GroupStatResult annotation, Set<String> usedNamesLower) {
+    if (annotation == null || annotation.rows() == null || annotation.rows().isEmpty()) {
+      return List.of();
+    }
+    Set<String> used = usedNamesLower != null ? usedNamesLower : new LinkedHashSet<>();
+    List<SheetSource> perGroup = annotationSheetsBySampleGroup(annotation, used);
+    if (!perGroup.isEmpty()) {
+      return perGroup;
+    }
+    // No included groups — one Results sheet; rows materialize in writeRows.
+    boolean sampleGt = AnalysisSession.get().isShowAlleleCnGenotype();
+    List<String> headers =
+        AnalysisLongTsvExport.annotationHeaders(sampleGt, annotation.signalChannels());
+    List<GroupStatResult.Row> allRows = List.copyOf(annotation.rows());
+    FeatureValueBundle bundle = AnalysisSession.get().getSignalBundle();
+    String name = uniqueName("Results", used);
+    used.add(name.toLowerCase(Locale.ROOT));
+    return List.of(new SheetSource() {
+      @Override public String name() { return name; }
+      @Override public List<String> headers() { return headers; }
+      @Override public int estimatedRows() { return allRows.size(); }
+      @Override public void writeRows(Consumer<List<String>> rowConsumer) {
+        for (GroupStatResult.Row row : allRows) {
+          for (List<String> cells : annotationRows(annotation, row, null, sampleGt, bundle)) {
+            rowConsumer.accept(cells);
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Merged gene×event rows: {@code n_signal} = sample count, {@code samples} = semicolon list.
+   * When genotype export is on, AA / BB / other labels become separate merged rows
+   * (not one row per sample). Event types (Gain / Loss / LOH) are already separate
+   * annotation rows from annotate.
+   */
+  private static List<List<String>> annotationRows(
+      GroupStatResult annotation,
+      GroupStatResult.Row row,
+      Set<String> sampleNamesInGroup,
+      boolean sampleGt,
+      FeatureValueBundle bundle) {
+    if (row == null) {
+      return List.of();
+    }
+    String gene = row.geneName() != null && !row.geneName().isBlank()
+        ? row.geneName()
+        : (row.unitId() != null ? row.unitId() : "");
+    String chrom = row.chromosome() != null ? row.chromosome() : "";
+    String start = Long.toString(row.start1Based());
+    String end = Long.toString(row.end1Based());
+    String direction = row.direction() != null ? row.direction() : "";
+    String locusId = annotationLocusId(row);
+    List<SampleTrack> samples =
+        matchingSamplesForExport(annotation, row, sampleNamesInGroup, bundle, locusId);
+    if (samples.isEmpty()) {
+      return List.of();
+    }
+    if (!sampleGt) {
+      return List.of(mergedAnnotationCells(
+          annotation, row, bundle, locusId, gene, chrom, start, end, direction,
+          samples, null));
+    }
+    Map<String, List<SampleTrack>> byGenotype = new LinkedHashMap<>();
+    for (SampleTrack track : samples) {
+      String gt = genotypeForSample(bundle, locusId, track);
+      if (gt == null || gt.isBlank()) {
+        gt = "?";
+      }
+      byGenotype.computeIfAbsent(gt, k -> new ArrayList<>()).add(track);
+    }
+    List<List<String>> out = new ArrayList<>(byGenotype.size());
+    for (Map.Entry<String, List<SampleTrack>> e : byGenotype.entrySet()) {
+      out.add(mergedAnnotationCells(
+          annotation, row, bundle, locusId, gene, chrom, start, end, direction,
+          e.getValue(), e.getKey()));
+    }
+    return out;
+  }
+
+  /** One Excel row: locus + value columns + n_signal + semicolon samples + direction [+ genotype]. */
+  private static List<String> mergedAnnotationCells(
+      GroupStatResult annotation,
+      GroupStatResult.Row row,
+      FeatureValueBundle bundle,
+      String locusId,
+      String gene,
+      String chrom,
+      String start,
+      String end,
+      String direction,
+      List<SampleTrack> samples,
+      String genotypeOrNull) {
+    StringBuilder joined = new StringBuilder();
+    int n = 0;
+    for (SampleTrack track : samples) {
+      String name = track != null ? track.getDisplayName() : null;
+      if (name == null || name.isBlank()) {
+        continue;
+      }
+      if (joined.length() > 0) {
+        joined.append(';');
+      }
+      joined.append(name);
+      n++;
+    }
+    List<String> cells = new ArrayList<>();
+    cells.add(gene);
+    cells.add(chrom);
+    cells.add(start);
+    cells.add(end);
+    cells.addAll(valueCellsForTracks(annotation, row, bundle, locusId, samples));
+    cells.add(Integer.toString(n));
+    cells.add(joined.toString());
+    cells.add(direction);
+    if (genotypeOrNull != null) {
+      cells.add(genotypeOrNull);
+    }
+    return cells;
+  }
+
+  /** Channel means over {@code samples}, or legacy single value when no channels. */
+  private static List<String> valueCellsForTracks(
+      GroupStatResult annotation,
+      GroupStatResult.Row row,
+      FeatureValueBundle bundle,
+      String locusId,
+      List<SampleTrack> samples) {
+    List<SignalChannel> channels =
+        annotation != null ? annotation.signalChannels() : List.of();
+    if (channels == null || channels.isEmpty()) {
+      return AnalysisLongTsvExport.annotationValueCells(annotation, row, bundle, null);
+    }
+    List<String> cells = new ArrayList<>(channels.size());
+    for (SignalChannel ch : channels) {
+      Double mean = null;
+      if (bundle != null && locusId != null && samples != null) {
+        FeatureValueMatrix matrix = bundle.matrix(ch.id());
+        if (matrix != null) {
+          List<Double> vals = matrix.valuesFor(locusId, samples);
+          double m = GroupStatEngine.mean(vals);
+          if (Double.isFinite(m)) {
+            mean = m;
+          }
+        }
+      }
+      if (mean == null && annotation != null && row != null) {
+        mean = annotation.channelValue(row.unitId(), ch.id());
+      }
+      cells.add(SignalValueType.format(ch.type(), mean));
+    }
+    return cells;
+  }
+
+  /**
+   * Samples that belong on this annotation export row.
+   * Prefer bundle pass + optional allele-CN event match so slim table summaries
+   * do not drop genes from per-group sheets.
+   */
+  private static List<SampleTrack> matchingSamplesForExport(
+      GroupStatResult annotation,
+      GroupStatResult.Row row,
+      Set<String> sampleNamesInGroup,
+      FeatureValueBundle bundle,
+      String locusId) {
+    List<SignalChannel> channels =
+        annotation != null ? annotation.signalChannels() : List.of();
+    if (bundle != null && !bundle.isEmpty() && locusId != null && !locusId.isBlank()) {
+      List<SampleTrack> deviant =
+          SignalAnnotator.deviantTracksForUnit(bundle, channels, null, locusId);
+      SignalEventDirection wantDir = SignalEventDirection.parseRowDirection(
+          row != null ? row.direction() : null);
+      List<SampleTrack> out = new ArrayList<>();
+      for (SampleTrack track : deviant) {
+        if (track == null || track.getDisplayName() == null) {
+          continue;
+        }
+        if (sampleNamesInGroup != null && !sampleNamesInGroup.contains(track.getDisplayName())) {
+          continue;
+        }
+        if (wantDir != null && wantDir != SignalEventDirection.NONE) {
+          SignalEventDirection got =
+              SignalEventDirection.fromBundleSample(bundle, channels, locusId, track);
+          if (got != wantDir) {
+            continue;
+          }
+        }
+        out.add(track);
+      }
+      if (!out.isEmpty()) {
+        return out;
+      }
+    }
+    // Fallback: table expand summaries (may be slimmed).
+    List<SampleTrack> fromGroups = new ArrayList<>();
+    if (row == null || row.groups() == null) {
+      return fromGroups;
+    }
+    for (GroupStatResult.GroupSummary g : row.groups()) {
+      if (g == null || g.groupName() == null || SignalAnnotator.isCohortExpandSummary(g)) {
+        continue;
+      }
+      if (sampleNamesInGroup != null && !sampleNamesInGroup.contains(g.groupName())) {
+        continue;
+      }
+      SampleTrack track = trackByName(bundle, g.groupName());
+      if (track != null) {
+        fromGroups.add(track);
+      } else {
+        fromGroups.add(new SampleTrack(g.groupName()));
+      }
+    }
+    return fromGroups;
+  }
+
+  private static String annotationLocusId(GroupStatResult.Row row) {
+    if (row == null) {
+      return null;
+    }
+    if (row.geneName() != null && !row.geneName().isBlank()) {
+      return row.geneName();
+    }
+    return SignalEventDirection.locusUnitId(row.unitId());
+  }
+
+  private static SampleTrack trackByName(FeatureValueBundle bundle, String sampleName) {
+    if (bundle == null || sampleName == null) {
+      return null;
+    }
+    for (SampleTrack track : bundle.tracks()) {
+      if (track != null && sampleName.equals(track.getDisplayName())) {
+        return track;
+      }
+    }
+    return null;
+  }
+
+  private static String genotypeForSample(
+      FeatureValueBundle bundle,
+      String unitId,
+      SampleTrack track) {
+    if (bundle == null || unitId == null || track == null) {
+      return "";
+    }
+    String gt = bundle.genotype(unitId, track);
+    return gt != null ? gt : "";
+  }
+
+  /**
+   * Compact gene/signal listing sheets — one per {@link SampleGroup} — using the same
+   * columns as {@link org.baseplayer.analysis.export.AnalysisLongTsvExport} annotation TSV.
+   * Sheet wrappers are cheap; row cells materialize in {@link SheetSource#writeRows}.
+   */
+  public static List<SheetSource> annotationSheetsBySampleGroup(
+      GroupStatResult annotation, Set<String> usedNamesLower) {
+    if (annotation == null || annotation.rows() == null || annotation.rows().isEmpty()) {
+      return List.of();
+    }
+    List<GroupStatResult.Row> allRows = List.copyOf(annotation.rows());
+    boolean sampleGt = AnalysisSession.get().isShowAlleleCnGenotype();
+    List<String> headers =
+        AnalysisLongTsvExport.annotationHeaders(sampleGt, annotation.signalChannels());
+    FeatureValueBundle bundle = AnalysisSession.get().getSignalBundle();
+    return GroupExcelSheets.forEachSampleGroup(usedNamesLower, (sheetName, group) -> {
+      Set<String> inGroup = GroupExcelSheets.sampleNamesInGroup(group);
+      if (inGroup.isEmpty()) {
+        return null;
+      }
+      String name = sheetName.startsWith("Signals") ? sheetName : ("Signals - " + sheetName);
+      if (name.length() > 31) {
+        name = name.substring(0, 31);
+      }
+      final String sheet = name;
+      final Set<String> groupNames = Set.copyOf(inGroup);
+      return new SheetSource() {
+        @Override public String name() { return sheet; }
+        @Override public List<String> headers() { return headers; }
+        @Override public int estimatedRows() { return allRows.size(); }
+        @Override public void writeRows(Consumer<List<String>> rowConsumer) {
+          for (GroupStatResult.Row row : allRows) {
+            for (List<String> cells :
+                annotationRows(annotation, row, groupNames, sampleGt, bundle)) {
+              rowConsumer.accept(cells);
+            }
+          }
+        }
+      };
+    });
   }
 
   private static void appendSheets(

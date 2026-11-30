@@ -22,7 +22,6 @@ import org.baseplayer.variant.VariantTypeVisuals;
 import org.baseplayer.variant.VcfVariantType;
 import org.baseplayer.variant.ui.components.AbstractNestedVariantTable;
 import org.baseplayer.variant.ui.components.AbstractNestedVariantTable.GeneGroup;
-import org.baseplayer.variant.ui.components.LohVariantTable;
 import org.baseplayer.variant.ui.components.SvVariantTable;
 import org.baseplayer.variant.ui.components.VariantDetailsPanel;
 import org.baseplayer.variant.ui.components.VariantTable;
@@ -33,12 +32,12 @@ import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
 
 /**
- * Point / SV / LOH variant table chrome: table construction, live search (selected results
+ * Point / SV variant table chrome: table construction, live search (selected results
  * tab only), row select → details, and genome navigation.
  */
 final class VariantTableChrome {
 
-    /** FXML table nodes; per-type arrays follow {@code SvVariantTable.TYPE_ORDER} / {@code LohVariantTable.TYPE_ORDER}. */
+    /** FXML table nodes; per-type arrays follow {@code SvVariantTable.TYPE_ORDER}. */
     record Nodes(
             TableView<VariantNode> codingTable,
             TableView<VariantNode> intronicTable,
@@ -46,7 +45,6 @@ final class VariantTableChrome {
             Tab codingTab,
             Tab intronicTab,
             Tab intergenicTab,
-            Tab lohRegionsTab,
             TabPane resultsTabPane,
             TextField tableSearchField,
             TableView<?> svAllTable,
@@ -54,11 +52,7 @@ final class VariantTableChrome {
             TableView<?>[] svTypeTables,
             Tab[] svTypeTabs,
             TabPane svResultsTabPane,
-            TextField svTableSearchField,
-            TableView<?> lohAllTable,
-            Tab lohAllTab,
-            TableView<?>[] lohTypeTables,
-            Tab[] lohTypeTabs) {}
+            TextField svTableSearchField) {}
 
     private final ManagerContext ctx;
     private final ModeHost modeHost;
@@ -67,7 +61,6 @@ final class VariantTableChrome {
 
     VariantTable variantTable;
     SvVariantTable svVariantTable;
-    LohVariantTable lohVariantTable;
     private final VariantDetailsPanel pointVariantDetails = new VariantDetailsPanel();
     private final VariantDetailsPanel svVariantDetails = new VariantDetailsPanel();
 
@@ -121,17 +114,6 @@ final class VariantTableChrome {
             svVariantTable.initializeColumns();
             // FXML lists every SV type tab; prune to types observed in open VCFs.
             svVariantTable.setBaseTabTitles();
-        }
-        if (n.lohAllTable() != null) {
-            // LOH reuses the point-mutation search box.
-            lohVariantTable = new LohVariantTable(
-                n.lohAllTable(), n.lohAllTab(),
-                typeMap(LohVariantTable.TYPE_ORDER, n.lohTypeTables()),
-                typeMap(LohVariantTable.TYPE_ORDER, n.lohTypeTabs()),
-                this::handleGeneRowDoubleClick,
-                row -> selectVariant(row, false),
-                this::gotoLohVariant);
-            lohVariantTable.initializeColumns();
         }
 
         if (n.tableSearchField() != null) {
@@ -196,9 +178,6 @@ final class VariantTableChrome {
             variantTable.setTableSearchQuery(
                 "", AbstractNestedVariantTable.SearchBucket.NONE, null);
         }
-        if (lohVariantTable != null) {
-            lohVariantTable.setSearchQuery("");
-        }
         if (svVariantTable != null) {
             svVariantTable.setSearchQuery(
                 "", SvVariantTable.SearchScope.NONE, null, null);
@@ -224,12 +203,6 @@ final class VariantTableChrome {
             }
             return;
         }
-        if (selected == n.lohRegionsTab()) {
-            if (lohVariantTable != null) {
-                lohVariantTable.rememberSearchQuery(query);
-            }
-            return;
-        }
         if (selected == n.codingTab() || selected == n.intronicTab() || selected == n.intergenicTab()) {
             if (variantTable != null) {
                 variantTable.rememberSearchQuery(query);
@@ -252,7 +225,7 @@ final class VariantTableChrome {
     }
 
     /**
-     * Apply debounced point/LOH/feature/group-comparison search to the
+     * Apply debounced point/feature/group-comparison search to the
      * currently selected results tab only.
      */
     private void applyPointTableSearchNow() {
@@ -290,12 +263,6 @@ final class VariantTableChrome {
             }
             return;
         }
-        if (selected == n.lohRegionsTab()) {
-            if (lohVariantTable != null) {
-                lohVariantTable.setSearchQuery(q);
-            }
-            return;
-        }
         if (selected == modeHost.pointGroupResultsTab()) {
             if (modeHost.pointEnrichmentPanel() != null) {
                 modeHost.pointEnrichmentPanel().getResultTable().setSearchQuery(q);
@@ -315,9 +282,6 @@ final class VariantTableChrome {
             && selected != n.intergenicTab()) {
             variantTable.setTableSearchQuery(
                 "", AbstractNestedVariantTable.SearchBucket.NONE, null);
-        }
-        if (lohVariantTable != null && selected != n.lohRegionsTab()) {
-            lohVariantTable.setSearchQuery("");
         }
         if (modeHost.pointEnrichmentPanel() != null && selected != modeHost.pointGroupResultsTab()) {
             modeHost.pointEnrichmentPanel().getResultTable().setSearchQuery("");
@@ -425,23 +389,6 @@ final class VariantTableChrome {
         }
     }
 
-    /** LOH: zoom to the AA/BB span like a deletion. */
-    void gotoLohVariant(VariantTable.TableRow row) {
-        if (row == null || row.node() == null) {
-            return;
-        }
-        VariantNode node = row.node();
-        if (VariantTypeVisuals.isLohRegion(node.type) && node.svEnd >= node.position) {
-            String chrom = rowChromosome(row);
-            long end = node.svEnd > node.position ? node.svEnd : node.position + 1;
-            gotoPaddedSpan(chrom, node.position, end,
-                "LOH:" + chrom + ":" + node.position + "-" + node.svEnd,
-                resolveTracksFromCalls(node.getSamples()));
-            return;
-        }
-        gotoVariant(row);
-    }
-
     private void gotoPositionWindow(String chrom, long position, List<SampleTrack> tracks) {
         long minViewLength = 40;
         final long navStart = Math.max(1, position - minViewLength / 2);
@@ -452,7 +399,7 @@ final class VariantTableChrome {
             "Position:" + position);
     }
 
-    /** SV / LOH span navigation with padding, then load variants for the region. */
+    /** SV span navigation with padding, then load variants for the region. */
     private void gotoPaddedSpan(
             String chrom, long start, long end, String label, List<SampleTrack> tracks) {
         long[] view = paddedSvSpan(start, end);
@@ -481,8 +428,6 @@ final class VariantTableChrome {
         Runnable gotoAction = () -> {
             if (structural) {
                 gotoSvVariant(gotoRow);
-            } else if (VariantTypeVisuals.isLohRegion(node.type)) {
-                gotoLohVariant(gotoRow);
             } else {
                 gotoVariant(gotoRow);
             }

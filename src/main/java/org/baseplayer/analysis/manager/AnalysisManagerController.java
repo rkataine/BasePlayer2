@@ -63,18 +63,14 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
 
     @FXML private Tab pointMutationsTab;
     @FXML private Tab structuralVariantsTab;
-    @FXML private Tab lohRegionsTab;
     @FXML private SplitPane pointMainSplitPane;
     @FXML private SplitPane svMainSplitPane;
     @FXML private VBox svFiltersHost;
     @FXML private TabPane svResultsTabPane;
-    @FXML private TabPane lohResultsTabPane;
     @FXML private Tab svAllTab, svDelTab, svDupTab, svCnvGainTab, svCnvLossTab, svCnvNeutralTab,
         svInvTab, svTraTab, svBndTab, svInsTab;
     @FXML private TableView<?> svAllTable, svDelTable, svDupTable, svCnvGainTable, svCnvLossTable,
         svCnvNeutralTable, svInvTable, svTraTable, svBndTable, svInsTable;
-    @FXML private Tab lohAllTab, lohAaTab, lohBbTab;
-    @FXML private TableView<?> lohAllTable, lohAaTable, lohBbTable;
 
     // Loading Modal
     @FXML private VBox loadingModal;
@@ -96,7 +92,6 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
     @FXML private Label groupComparisonSummaryLabel;
     @FXML private Button refreshComparisonGroupsButton;
     @FXML private RadioButton presentMatchAllRadio, presentMatchAnyRadio;
-    @FXML private Button calculateLohButton;
 
     // Filter Tab: Control Files
     @FXML private Label controlFilePathLabel;
@@ -184,7 +179,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
                 sharedSampleRangeSlider, geneLevelComparisonCheckBox, comparisonWindowField,
                 comparisonWindowApplyButton, commonVariantsHelpLabel, comparisonGroupsContainer,
                 groupComparisonSummaryLabel, refreshComparisonGroupsButton,
-                presentMatchAllRadio, presentMatchAnyRadio, calculateLohButton, pointPatternsHost),
+                presentMatchAllRadio, presentMatchAnyRadio, pointPatternsHost),
             batch::scheduleFilterUpdate,
             batch::scheduleImmediateFilterApply,
             ctx.filterEvents::isSuppressed);
@@ -219,6 +214,11 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
         pointWorkspace.setControl(controlFilesPanel);
 
         exportCoordinator.bind(() -> ctx.stage, tableChrome::variantTable, tableChrome::svVariantTable);
+        exportCoordinator.bindActiveContext(
+            () -> modeHost != null ? modeHost.activeToolTabText() : null,
+            () -> modeHost != null
+                ? modeHost.activeMutationMode()
+                : org.baseplayer.analysis.AnalysisMode.MUTATIONS_POINT);
         busyGate.install(
             new VariantBusyOverlay.Nodes(loadingModal, loadingSpinner, loadingStatusLabel),
             modeHost.lockTargets(),
@@ -239,7 +239,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
     private void buildCollaborators() {
         tableChrome = new VariantTableChrome(ctx, new VariantTableChrome.Nodes(
             codingTable, intronicTable, intergenicTable, codingTab, intronicTab, intergenicTab,
-            lohRegionsTab, resultsTabPane, tableSearchField,
+            resultsTabPane, tableSearchField,
             svAllTable, svAllTab,
             new TableView<?>[] {
                 svDelTable, svDupTable, svCnvGainTable, svCnvLossTable, svCnvNeutralTable,
@@ -247,17 +247,14 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
             new Tab[] {
                 svDelTab, svDupTab, svCnvGainTab, svCnvLossTab, svCnvNeutralTab,
                 svInvTab, svTraTab, svBndTab, svInsTab },
-            svResultsTabPane, svTableSearchField,
-            lohAllTable, lohAllTab,
-            new TableView<?>[] { lohAaTable, lohBbTable },
-            new Tab[] { lohAaTab, lohBbTab }));
+            svResultsTabPane, svTableSearchField));
         features = new AnnotationFeatureTabs(
             ctx, tableChrome,
             new AnnotationFeatureTabs.Nodes(resultsTabPane, intergenicTab, tableSearchField),
             filter -> tables.scheduleRebuild(filter));
         tableChrome.bindFeatureTabs(features);
         tables = new TableUiCoordinator(ctx, tableChrome, features, exportCoordinator,
-            new TableUiCoordinator.Nodes(resultsTabPane, intergenicTab, lohRegionsTab, tableSearchField));
+            new TableUiCoordinator.Nodes(resultsTabPane, intergenicTab, tableSearchField));
         control = new ControlAnnotationOrchestrator(
             ctx,
             () -> controlFilesRoot != null
@@ -269,7 +266,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
         batch = new AnalysisBatchActions(ctx, tables, control, this::loadData);
         modeHost.bind(
             new ModeHost.Nodes(
-                filterTabPane, pointMutationsTab, structuralVariantsTab, lohRegionsTab,
+                filterTabPane, pointMutationsTab, structuralVariantsTab,
                 pointMainSplitPane, svMainSplitPane, svFiltersHost, resultsTabPane, svResultsTabPane,
                 annotateAllChromosomesButton, svAnnotateAllChromosomesButton, reloadBannerButton),
             new ModeHost.Callbacks(
@@ -278,7 +275,8 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
                 batch::scheduleImmediateFilterApply,
                 batch::scheduleSignalComparisonUpdate,
                 batch::scheduleImmediateSignalComparisonApply,
-                batch::calculateLohRegions,
+                batch::calculateInheritanceLoaded,
+                batch::calculateInheritanceAll,
                 batch::annotateAllChromosomes,
                 batch::reloadFilteredVariants,
                 control::wireControlFilesPanel,
@@ -562,8 +560,7 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
             universe.addAll(ctx.vcfManager.getSessionAvailableTypes());
         }
         modeHost.syncSignalDatasetTabs();
-        modeHost.updateModeTabVisibility(
-            ctx.vcfManager, universe, filter -> tables.updateLohTabVisibility(filter, false));
+        modeHost.updateModeTabVisibility(universe);
         modeHost.syncActiveSignalPointers();
     }
 
@@ -630,15 +627,11 @@ public class AnalysisManagerController implements Initializable, PostLoadTablePo
     }
 
     @FXML
-    private void handleCalculateLohRegions() {
-        batch.calculateLohRegions();
-    }
-
-    @FXML
     private void handleRefreshComparisonGroups() {
         for (VariantClassWorkspace ws : ctx.workspaces()) {
             ws.refreshComparisonGroups();
         }
+        modeHost.updateInheritanceTabVisibility();
     }
 
     /** Point and SV share ClinVar; control VCF add/remove buttons belong to the Point panel. */

@@ -21,7 +21,7 @@ public final class VariantDensityPyramid {
   public static final long[] BIN_SIZES_BP = { 1_000_000L, 100_000L, 10_000L, 1_000L };
 
   public enum Channel {
-    SNV, INDEL, DEL, CNV_LOSS, INV, DUP, CNV_GAIN, INS, TRA, BND, LOH_AA, LOH_BB
+    SNV, INDEL, DEL, CNV_LOSS, INV, DUP, CNV_GAIN, INS, TRA, BND
   }
 
   public record SvSpan(long start, long end, VcfVariantType type, int sampleCount) {}
@@ -62,7 +62,7 @@ public final class VariantDensityPyramid {
   }
 
   public static Channel channelForType(VcfVariantType type) {
-    return channelFor(type, VariantTypeVisuals.isCnv(type) || VariantTypeVisuals.isLohRegion(type));
+    return channelFor(type, VariantTypeVisuals.isCnv(type));
   }
 
   private final VariantList sourceList;
@@ -223,7 +223,7 @@ public final class VariantDensityPyramid {
   }
 
   /**
-   * One pass over the visible chain (+ LOH / upstream SV spans), filling every level.
+   * One pass over the visible chain (+ upstream SV spans), filling every level.
    * Call off the FX thread. {@code chainGeneration} / {@code displayedFingerprint}
    * must be the same values the FX thread will use in {@link #matches}.
    */
@@ -310,18 +310,9 @@ public final class VariantDensityPyramid {
     VariantNode walk = variants.getVisibleHead();
     while (walk != null) {
       accumulate(variants, walk, filter, displayed, passing, trackCapacity,
-          chromStart, chromEnd, bits, binCounts, spans, false,
+          chromStart, chromEnd, bits, binCounts, spans,
           groupBits, trackGroupIndexes);
       walk = walk.nextVisible;
-    }
-
-    for (VariantNode node : variants.getLohRegions()) {
-      if (node == null || !VariantTypeVisuals.isLohRegion(node.type)) {
-        continue;
-      }
-      accumulate(variants, node, filter, displayed, passing, trackCapacity,
-          chromStart, chromEnd, bits, binCounts, spans, true,
-          groupBits, trackGroupIndexes);
     }
 
     Level[] levels = new Level[nLevels];
@@ -458,7 +449,6 @@ public final class VariantDensityPyramid {
       BitSet[][][] bits,
       int[] binCounts,
       List<SvSpan> spans,
-      boolean treatAsSvSpan,
       BitSet[][][][] groupBits,
       int[][] trackGroupIndexes) {
     if (node == null) {
@@ -470,14 +460,12 @@ public final class VariantDensityPyramid {
       return;
     }
 
-    boolean isSvWithSpan = treatAsSvSpan
-        || (node.svEnd > node.position
-            && (node.type == VcfVariantType.SV_DELETION
-                || node.type == VcfVariantType.SV_INSERTION
-                || node.type == VcfVariantType.SV_DUPLICATION
-                || node.type == VcfVariantType.SV_INVERSION
-                || VariantTypeVisuals.isCnv(node.type)
-                || VariantTypeVisuals.isLohRegion(node.type)));
+    boolean isSvWithSpan = node.svEnd > node.position
+        && (node.type == VcfVariantType.SV_DELETION
+            || node.type == VcfVariantType.SV_INSERTION
+            || node.type == VcfVariantType.SV_DUPLICATION
+            || node.type == VcfVariantType.SV_INVERSION
+            || VariantTypeVisuals.isCnv(node.type));
 
     Channel channel = channelFor(node.type, isSvWithSpan);
     if (channel == null) {
@@ -564,8 +552,6 @@ public final class VariantDensityPyramid {
       case SV_INSERTION -> Channel.INS;
       case SV_TRANSLOCATION -> Channel.TRA;
       case SV_BREAKEND -> Channel.BND;
-      case LOH_AA -> Channel.LOH_AA;
-      case LOH_BB -> Channel.LOH_BB;
       // Untyped / copy-neutral CNV: no dedicated density channel (keep out of DEL/DUP).
       case SV_CNV, SV_CNV_NEUTRAL -> null;
       default -> svSpan ? Channel.DEL : null;

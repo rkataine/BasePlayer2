@@ -4,7 +4,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
- * Throttled progress reporter for genotype-heavy / LOH comparison rebuilds.
+ * Throttled progress reporter for genotype-heavy / allele-CN comparison rebuilds.
  * Drives {@link org.baseplayer.services.LoadingManager} ETA via fine-grained units
  * (1000 units per chromosome) and a human-readable stage suffix.
  *
@@ -71,7 +71,7 @@ public final class ComparisonProgress {
     reportStageProgress(processed, nodeTotal);
   }
 
-  /** Within-stage progress with an explicit total (e.g. LOH region count). */
+  /** Within-stage progress with an explicit total (e.g. allele-CN region count). */
   public void reportStageProgress(int processed, int totalInStage) {
     if (totalInStage <= 0) {
       publishUnits(unitsForFraction(stageEnd));

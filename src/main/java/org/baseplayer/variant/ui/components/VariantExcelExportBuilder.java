@@ -354,12 +354,6 @@ public final class VariantExcelExportBuilder {
             return "";
         }
         String raw = call.gt != null ? call.gt : "";
-        if (node != null && VariantTypeVisuals.isLohRegion(node.type)) {
-            String loh = node.lohAlleleClass(call);
-            if (loh != null && !loh.isBlank()) {
-                return loh + " (" + (raw.isBlank() ? "." : raw) + ")";
-            }
-        }
         return raw;
     }
 

@@ -875,7 +875,7 @@ VBox {
   -fx-background-color: -bp-surface;
 }
 
-/* Thin bar above Coding/SV/LOH tables: annotate, search, Excel (visible on every results tab). */
+/* Thin bar above Coding/SV/Signal tables: annotate, search, Excel (visible on every results tab). */
 .variant-table-area {
   -fx-background-color: -bp-surface;
 }

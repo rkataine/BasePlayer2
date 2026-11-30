@@ -1,5 +1,6 @@
 package org.baseplayer.variant;
 
+import org.baseplayer.analysis.allelecn.AlleleCnInterval;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,20 +27,20 @@ import javafx.application.Platform;
 import javafx.scene.paint.Color;
 
 /**
- * Headless LOH comparison bench: load one parental + one child VCF, run
- * {@link VariantList#rebuildForComparison}, print {@link LohTiming} lines and
- * a sample of LOH regions — without opening the GUI.
+ * Headless allele-CN comparison bench: load one parental + one child VCF, run
+ * {@link VariantList#rebuildForComparison}, print allele-CN intervals via
+ * {@link AlleleCnRegionBuilder#buildIntervals} — without opening the GUI.
  *
  * <pre>
  * Usage:
- *   LohFlowBench --parental parent.vcf.gz --child child.vcf.gz
+ *   AlleleCnFlowBench --parental parent.vcf.gz --child child.vcf.gz
  *                [--chrom 1] [--gap 100000] [--repeat 2] [--cold]
  *                [--show 20] [--parental-sample NAME] [--child-sample NAME]
  * </pre>
  */
-public final class LohFlowBench {
+public final class AlleleCnFlowBench {
 
-  private LohFlowBench() {}
+  private AlleleCnFlowBench() {}
 
   public static void main(String[] args) throws Exception {
     Args parsed = Args.parse(args);
@@ -79,7 +80,7 @@ public final class LohFlowBench {
       registry.getSampleList().add(childSample);
 
       SampleGroup group = registry.createGroupForTracks(
-          List.of(parentalTrack, childTrack), "loh-bench", Color.web("#7dcea0"));
+          List.of(parentalTrack, childTrack), "allelecn-bench", Color.web("#7dcea0"));
       if (group == null) {
         throw new IllegalStateException("Failed to create sample group");
       }
@@ -99,14 +100,14 @@ public final class LohFlowBench {
       String chrom = resolveChromosome(parsed.chrom, parentalReader, childReader);
       long chromLen = chromosomeLength(parentalReader, chrom, childReader);
 
-      System.err.println("[LOH-bench] parental=" + parentalPath.getFileName()
+      System.err.println("[AlleleCN-bench] parental=" + parentalPath.getFileName()
           + " sample=" + parentalSample
           + " mapped=" + parentalLoader.getMappedSampleCount());
-      System.err.println("[LOH-bench] child=" + childPath.getFileName()
+      System.err.println("[AlleleCN-bench] child=" + childPath.getFileName()
           + " sample=" + childSample
           + " mapped=" + childLoader.getMappedSampleCount());
-      System.err.println("[LOH-bench] chrom=" + chrom
-          + " gapBp=" + (parsed.gapBp > 0 ? parsed.gapBp : LohRegionBuilder.DEFAULT_GAP_BP)
+      System.err.println("[AlleleCN-bench] chrom=" + chrom
+          + " gapBp=" + (parsed.gapBp > 0 ? parsed.gapBp : AlleleCnRegionBuilder.DEFAULT_GAP_BP)
           + " repeat=" + parsed.repeat);
 
       long loadStart = System.nanoTime();
@@ -117,81 +118,75 @@ public final class LohFlowBench {
       cursor = childLoader.streamChromosomeVariantsToList(
           chrom, variants, cursor, null, null, chromLen);
       long loadMs = (System.nanoTime() - loadStart) / 1_000_000L;
-      System.err.println("[LOH-bench] loaded nodes=" + variants.size()
+      System.err.println("[AlleleCN-bench] loaded nodes=" + variants.size()
           + " load=" + loadMs + "ms");
 
-      VariantFilter filter = buildLohFilter(parsed.gapBp);
-      System.err.println("[LOH-bench] lohMode=" + filter.isLohMode()
-          + " hetTracks=" + filter.getLohHeterozygousTrackIndices()
-          + " homTracks=" + filter.getLohHomozygousTrackIndices()
+      VariantFilter filter = buildAlleleCnFilter(parsed.gapBp);
+      System.err.println("[AlleleCN-bench] alleleCnMode=" + filter.isAlleleCnMode()
+          + " hetTracks=" + filter.getAlleleCnHetTrackIndices()
+          + " homTracks=" + filter.getAlleleCnHomTrackIndices()
           + " cohort=" + filter.comparisonCohortSummary());
 
-      if (!filter.isLohMode()) {
-        fail("Filter is not in LOH mode — check Parental/Child tags and roles");
+      if (!filter.isAlleleCnMode()) {
+        fail("Filter is not in allele-CN mode — check Parental/Child tags and roles");
       }
 
       for (int i = 1; i <= parsed.repeat; i++) {
         if (i > 1 && parsed.coldRepeat) {
           variants.invalidateVisibleFilterKey();
-          variants.clearLohRegions();
         }
-        System.err.println("[LOH-bench] --- pass " + i + "/" + parsed.repeat
+        System.err.println("[AlleleCN-bench] --- pass " + i + "/" + parsed.repeat
             + (i == 1 ? " (cold)" : parsed.coldRepeat ? " (cold)" : " (warm)")
             + " ---");
 
         long tFilter = System.nanoTime();
         variants.rebuildForComparison(filter, null);
         long filterMs = (System.nanoTime() - tFilter) / 1_000_000L;
-        System.err.println("[LOH-bench] pass=" + i
+        System.err.println("[AlleleCN-bench] pass=" + i
             + " filterRebuild=" + filterMs + "ms"
-            + " visible=" + countVisible(variants)
-            + " regionsBeforeCalc=" + variants.getLohRegions().size());
+            + " visible=" + countVisible(variants));
 
         long tCalc = System.nanoTime();
-        variants.calculateLohRegions(filter, null);
+        List<AlleleCnInterval> intervals = AlleleCnRegionBuilder.buildIntervals(
+            chrom, variants.getFirst(), filter, null);
         long calcMs = (System.nanoTime() - tCalc) / 1_000_000L;
-        List<VariantNode> regions = variants.getLohRegions();
-        System.err.println("[LOH-bench] pass=" + i
-            + " calculateLoh=" + calcMs + "ms"
-            + " regions=" + regions.size());
+        System.err.println("[AlleleCN-bench] pass=" + i
+            + " buildIntervals=" + calcMs + "ms"
+            + " intervals=" + intervals.size());
         if (i == 1 || parsed.showEveryPass) {
-          printRegionSample(chrom, regions, parsed.show);
+          printIntervalSample(intervals, parsed.show);
         }
       }
     }
 
-    System.err.println("[LOH-bench] done");
+    System.err.println("[AlleleCN-bench] done");
     // FX toolkit keeps a non-daemon thread alive.
     System.exit(0);
   }
 
-  private static VariantFilter buildLohFilter(int gapBp) {
+  private static VariantFilter buildAlleleCnFilter(int gapBp) {
     VariantFilter filter = new VariantFilter();
     Map<SampleTag, VariantFilter.GroupRole> roles = new EnumMap<>(SampleTag.class);
     roles.put(SampleTag.PARENTAL, VariantFilter.GroupRole.HETEROZYGOUS);
     roles.put(SampleTag.CHILD, VariantFilter.GroupRole.HOMOZYGOUS);
     filter.setTagRoles(roles);
     if (gapBp > 0) {
-      filter.setLohRegionGapOverrideBp(gapBp);
+      filter.setAlleleCnGapOverrideBp(gapBp);
     }
     return filter;
   }
 
-  private static void printRegionSample(String chrom, List<VariantNode> regions, int show) {
-    if (regions == null || regions.isEmpty() || show <= 0) {
+  private static void printIntervalSample(List<AlleleCnInterval> intervals, int show) {
+    if (intervals == null || intervals.isEmpty() || show <= 0) {
       return;
     }
-    int n = Math.min(show, regions.size());
-    System.err.println("[LOH-bench] first " + n + " regions:");
+    int n = Math.min(show, intervals.size());
+    System.err.println("[AlleleCN-bench] first " + n + " intervals:");
     for (int i = 0; i < n; i++) {
-      VariantNode r = regions.get(i);
-      if (r == null) {
-        continue;
-      }
-      long end = r.svEnd > r.position ? r.svEnd : r.position;
+      AlleleCnInterval iv = intervals.get(i);
       System.err.printf(Locale.ROOT,
-          "  %s:%d-%d %s samples=%d%n",
-          chrom, r.position, end, r.type, r.getSampleCount());
+          "  %s:%d-%d track=%d gt=%s%n",
+          iv.chromosome(), iv.start1Based(), iv.end1Based(), iv.trackIndex(), iv.genotype());
     }
   }
 
@@ -218,7 +213,7 @@ public final class LohFlowBench {
       fail(role + " sample '" + requested + "' not in VCF; have " + names);
     }
     if (names.size() > 1) {
-      System.err.println("[LOH-bench] warning: " + role + " VCF has " + names.size()
+      System.err.println("[AlleleCN-bench] warning: " + role + " VCF has " + names.size()
           + " samples; using first: " + names.get(0)
           + " (override with --" + role + "-sample)");
     }
@@ -316,19 +311,19 @@ public final class LohFlowBench {
   }
 
   private static void fail(String message) {
-    System.err.println("[LOH-bench] error: " + message);
+    System.err.println("[AlleleCN-bench] error: " + message);
     System.exit(1);
   }
 
   private static void printUsage() {
     System.err.println("""
         Usage:
-          LohFlowBench --parental <parent.vcf.gz> --child <child.vcf.gz>
+          AlleleCnFlowBench --parental <parent.vcf.gz> --child <child.vcf.gz>
                        [--chrom 1] [--gap 100000] [--repeat 1] [--cold]
                        [--show 20] [--parental-sample NAME] [--child-sample NAME]
 
         Gradle:
-          ./gradlew lohBench -Pparental=/path/p.vcf.gz -Pchild=/path/c.vcf.gz -Pchrom=1
+          ./gradlew alleleCnBench -Pparental=/path/p.vcf.gz -Pchild=/path/c.vcf.gz -Pchrom=1
         """);
   }
 

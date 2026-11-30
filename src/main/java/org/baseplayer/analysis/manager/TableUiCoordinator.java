@@ -20,7 +20,6 @@ import org.baseplayer.variant.VcfVariantType;
 import org.baseplayer.variant.ui.components.AbstractNestedVariantTable;
 import org.baseplayer.variant.ui.components.AbstractNestedVariantTable.GeneGroup;
 import org.baseplayer.variant.ui.components.AbstractNestedVariantTable.TableRow;
-import org.baseplayer.variant.ui.components.LohVariantTable;
 import org.baseplayer.variant.ui.components.SvVariantTable;
 import org.baseplayer.variant.ui.components.VariantTable;
 
@@ -35,7 +34,7 @@ import javafx.scene.control.TextField;
 
 /**
  * Table UI pipeline for Analysis Manager: schedules worker rebuilds ({@link TableRebuildService}),
- * applies results on the FX thread (Point / SV / LOH / annotation-feature tabs), and owns
+ * applies results on the FX thread (Point / SV / annotation-feature tabs), and owns
  * the tab-sync / fan-out helpers for BED annotation feature tabs.
  */
 final class TableUiCoordinator {
@@ -45,13 +44,11 @@ final class TableUiCoordinator {
     record Nodes(
             TabPane resultsTabPane,
             Tab intergenicTab,
-            Tab lohRegionsTab,
             TextField tableSearchField) {}
 
     private final ManagerContext ctx;
     private final VariantTableChrome chrome;
     private final ExportCoordinator export;
-    private final Nodes n;
 
     private final org.baseplayer.util.CoalescingJob rebuildJob =
         new org.baseplayer.util.CoalescingJob();
@@ -70,7 +67,6 @@ final class TableUiCoordinator {
         this.chrome = chrome;
         this.features = features;
         this.export = export;
-        this.n = nodes;
     }
 
     void install() {
@@ -95,7 +91,7 @@ final class TableUiCoordinator {
         rebuildJob.armPending();
     }
 
-    /** Task used for progress suffix while LOH is calculated (see batch actions). */
+    /** Task used for progress suffix while a long-running batch action runs (see batch actions). */
     void trackTask(ThreadRunner.RunnerTask task) {
         tableRebuildTask = task;
     }
@@ -193,7 +189,7 @@ final class TableUiCoordinator {
         final int myGen = gen;
         tableRebuildTask = ThreadRunner.get().submit(
             "Updating tables…",
-            () -> buildPrebuiltTableUi(result, "", "", ""),
+            () -> buildPrebuiltTableUi(result, "", ""),
             prebuilt -> {
                 try {
                     if (prebuilt != null) {
@@ -290,21 +286,18 @@ final class TableUiCoordinator {
         List<GeneGroup> intronicGroups,
         List<GeneGroup> intergenicGroups,
         TypedGroups sv,
-        TypedGroups loh,
         List<AnnotationFeatureTabs.AnnotationFeaturePrebuilt> annotationFeatures) {}
 
     private PrebuiltTableUi buildPrebuiltTableUi(
             TableRebuildService.TableRebuildResult result,
             String pointSearch,
-            String svSearch,
-            String lohSearch) {
+            String svSearch) {
         VariantFilter filter = result.filter();
         boolean pointExpand = AbstractNestedVariantTable.isActiveSearchQuery(pointSearch);
 
         List<BedTrack> annotationTracks = BedVariantAnnotation.annotationTracks();
-        // Point + feature tabs + SV All + SV types + LOH All + LOH types
-        int totalSteps = 3 + annotationTracks.size() + 1 + SvVariantTable.TYPE_ORDER.length
-            + 1 + LohVariantTable.TYPE_ORDER.length;
+        // Point + feature tabs + SV All + SV types
+        int totalSteps = 3 + annotationTracks.size() + 1 + SvVariantTable.TYPE_ORDER.length;
         int[] step = {0};
         Consumer<String> progress = label -> reportUiBuildProgress(++step[0], totalSteps, label);
 
@@ -347,17 +340,11 @@ final class TableUiCoordinator {
             if (sv == null) {
                 return null;
             }
-            TypedGroups loh = prebuildTypedGroups(
-                "LOH", LohVariantTable.TYPE_ORDER, result.lohAll(), result.lohByType(),
-                lohSearch, filter, progress);
-            if (loh == null) {
-                return null;
-            }
 
             LoadingManager.get().setProgress(totalSteps, totalSteps);
             updateTableRebuildProgress("");
             return new PrebuiltTableUi(
-                codingGroups, intronicGroups, intergenicGroups, sv, loh, annotationFeatures);
+                codingGroups, intronicGroups, intergenicGroups, sv, annotationFeatures);
         } catch (Throwable t) {
             System.err.println("Prebuilding table gene groups failed: " + t.getMessage());
             t.printStackTrace();
@@ -365,7 +352,7 @@ final class TableUiCoordinator {
         }
     }
 
-    /** All-tab + per-type gene groups for SV or LOH; {@code null} when interrupted. */
+    /** All-tab + per-type gene groups for SV; {@code null} when interrupted. */
     private static TypedGroups prebuildTypedGroups(
             String label,
             VcfVariantType[] order,
@@ -431,14 +418,10 @@ final class TableUiCoordinator {
         VariantFilter filterSnapshot = result.filter();
         VariantTable pointTable = chrome.variantTable();
         SvVariantTable svTable = chrome.svVariantTable;
-        LohVariantTable lohTable = chrome.lohVariantTable;
 
         pointTable.setDisplayContext(filterSnapshot);
         // Bind unfiltered groups; selected-tab search runs after this method returns.
         pointTable.rememberSearchQuery("");
-        if (lohTable != null) {
-            lohTable.rememberSearchQuery("");
-        }
         if (svTable != null) {
             svTable.rememberSearchQuery("");
         }
@@ -461,19 +444,11 @@ final class TableUiCoordinator {
                 prebuilt != null ? prebuilt.sv() : null,
                 svTable::setItems, svTable::setItemsWithPrebuiltGroups);
         }
-        if (lohTable != null) {
-            lohTable.setDisplayContext(filterSnapshot);
-            bindTypedTable(
-                LohVariantTable.TYPE_ORDER, result.lohAll(), result.lohByType(),
-                prebuilt != null ? prebuilt.loh() : null,
-                lohTable::setItems, lohTable::setItemsWithPrebuiltGroups);
-        }
 
         boolean pointEmpty = result.coding().isEmpty()
             && result.intronic().isEmpty()
             && result.intergenic().isEmpty();
         boolean svEmpty = result.svAll().isEmpty();
-        boolean lohEmpty = result.lohAll().isEmpty();
         export.refreshButtonVisibility(pointEmpty, svEmpty);
         // Point-only empty must NOT call setPlaceholder() — that resets SV tab titles to (0).
         if (pointEmpty) {
@@ -488,14 +463,6 @@ final class TableUiCoordinator {
             svTable.setPlaceholders(
                 svEmpty ? "No structural variants match current filter settings" : "", "");
         }
-        if (lohTable != null) {
-            lohTable.setPlaceholders(
-                lohEmpty
-                    ? "Press Calculate LOH regions after setting Parental/Marker = het and Child = hom"
-                    : "",
-                "");
-        }
-        updateLohTabVisibility(filterSnapshot, !lohEmpty);
 
         if (prebuilt != null) {
             features.applyAnnotationFeatureGroups(prebuilt.annotationFeatures());
@@ -521,7 +488,7 @@ final class TableUiCoordinator {
         });
     }
 
-    /** Shared SV / LOH bind: rows to observable lists, then prebuilt groups when available. */
+    /** SV bind: rows to observable lists, then prebuilt groups when available. */
     private static void bindTypedTable(
             VcfVariantType[] order,
             List<TableRow> all,
@@ -550,39 +517,6 @@ final class TableUiCoordinator {
             Map<VcfVariantType, ObservableList<TableRow>> byType,
             List<GeneGroup> allGroups,
             Map<VcfVariantType, List<GeneGroup>> byTypeGroups);
-    }
-
-    /** Bind freshly calculated LOH regions (groups built here, on FX). */
-    void applyLohCalculateResult(
-            VariantFilter filter,
-            List<TableRow> lohAll,
-            Map<VcfVariantType, List<TableRow>> lohByType) {
-        LohVariantTable lohTable = chrome.lohVariantTable;
-        if (lohTable == null) {
-            return;
-        }
-        TypedGroups groups = prebuildTypedGroups(
-            "LOH", LohVariantTable.TYPE_ORDER, lohAll, lohByType, "", filter, null);
-        bindTypedTable(
-            LohVariantTable.TYPE_ORDER, lohAll, lohByType, groups,
-            lohTable::setItems, lohTable::setItemsWithPrebuiltGroups);
-        lohTable.setDisplayContext(filter);
-        boolean empty = lohAll.isEmpty();
-        lohTable.setPlaceholders(empty ? "No LOH regions found for current roles" : "", "");
-        updateLohTabVisibility(filter, !empty);
-        if (n.lohRegionsTab() != null && n.resultsTabPane() != null
-                && n.resultsTabPane().getTabs().contains(n.lohRegionsTab())) {
-            n.resultsTabPane().getSelectionModel().select(n.lohRegionsTab());
-        }
-        if (ctx.vcfManager != null) {
-            Platform.runLater(() -> {
-                try {
-                    ctx.vcfManager.redrawSampleCanvases();
-                } catch (Throwable t) {
-                    System.err.println("Canvas redraw after LOH calculate failed: " + t.getMessage());
-                }
-            });
-        }
     }
 
     // ── Placeholders / items ──────────────────────────────────────────────────
@@ -618,26 +552,5 @@ final class TableUiCoordinator {
 
     private void setTablePlaceholders(Node codingPlaceholder, Node intronicPlaceholder, Node intergenicPlaceholder) {
         chrome.variantTable().setPlaceholders(codingPlaceholder, intronicPlaceholder, intergenicPlaceholder);
-    }
-
-    // ── LOH tab ───────────────────────────────────────────────────────────────
-
-    /**
-     * Show the LOH results sub-tab only after regions have been calculated.
-     */
-    void updateLohTabVisibility(VariantFilter filter, boolean hasRegions) {
-        if (n.resultsTabPane() == null || n.lohRegionsTab() == null) {
-            return;
-        }
-        boolean show = hasRegions;
-        if (show) {
-            if (!n.resultsTabPane().getTabs().contains(n.lohRegionsTab())) {
-                int index = features.indexAfterAnnotationFeatureTabs();
-                n.resultsTabPane().getTabs().add(
-                    Math.min(index, n.resultsTabPane().getTabs().size()), n.lohRegionsTab());
-            }
-        } else {
-            n.resultsTabPane().getTabs().remove(n.lohRegionsTab());
-        }
     }
 }

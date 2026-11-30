@@ -12,12 +12,12 @@ import org.baseplayer.samples.SampleTrack;
 import org.junit.jupiter.api.Test;
 
 /**
- * ASCAT-style LOH matrix + Sample Comparison min shared samples.
+ * ASCAT-style allele-CN event matrix + Sample Comparison min shared samples.
  */
-class AlleleCnLohSharedSamplesTest {
+class AlleleCnSharedSamplesTest {
 
   @Test
-  void sharedMinTwoKeepsOnlyGenesWithLohInAtLeastTwoSamples() {
+  void sharedMinTwoKeepsOnlyGenesWithEventInAtLeastTwoSamples() {
     SampleTrack a = new SampleTrack("A");
     SampleTrack b = new SampleTrack("B");
     SampleTrack c = new SampleTrack("C");
@@ -26,14 +26,15 @@ class AlleleCnLohSharedSamplesTest {
     matrix.setMissingDefault(0.0);
     matrix.putLocus("SHARED", "chr1", 100, 200);
     matrix.putLocus("SINGLE", "chr1", 300, 400);
-    // LOH-only collect stores only positive LOH hits.
+    // Event matrix stores only positive hits.
     matrix.put("SHARED", a, 1.0);
     matrix.put("SHARED", b, 1.0);
     matrix.put("SINGLE", a, 1.0);
 
-    SignalValueThresholds thr = SignalValueThresholds.defaultsFor(SignalValueKind.TABLE_LOH);
+    SignalValueThresholds thr = new SignalValueThresholds();
+    thr.setPositiveOnly(true);
     GroupStatResult annotated = SignalAnnotator.annotate(
-        AnalysisMode.SIGNAL, matrix, List.of(a, b, c), thr, "Signal TABLE_LOH / MEAN");
+        AnalysisMode.SIGNAL, matrix, List.of(a, b, c), thr, "Signal TABLE_VALUES / MEAN");
     assertEquals(2, annotated.rows().size());
 
     SignalComparisonSettings settings = new SignalComparisonSettings();

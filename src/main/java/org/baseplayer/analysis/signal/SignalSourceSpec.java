@@ -25,11 +25,6 @@ public final class SignalSourceSpec {
   private String bigWigNameContains = "";
   private int windowBp = DEFAULT_WINDOW_BP;
   private boolean requireBedScores = true;
-  /**
-   * When true and value kind is allele-CN LOH, only LOH segments contribute to genes
-   * (diploid 1/1 etc. are skipped at collect time). Legacy single-channel LOH path.
-   */
-  private boolean lohOnly = true;
   /** Multi-value channels (Minor/Major/…). Empty → single-matrix ValueSource path. */
   private List<SignalChannel> channels = List.of();
   /**
@@ -111,14 +106,6 @@ public final class SignalSourceSpec {
 
   public void setRequireBedScores(boolean requireBedScores) {
     this.requireBedScores = requireBedScores;
-  }
-
-  public boolean isLohOnly() {
-    return lohOnly;
-  }
-
-  public void setLohOnly(boolean lohOnly) {
-    this.lohOnly = lohOnly;
   }
 
   public List<SignalChannel> getChannels() {

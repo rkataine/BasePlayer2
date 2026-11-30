@@ -36,14 +36,21 @@ public final class AnalysisExportService {
     if (AnalysisLongTsvExport.hasComparisonEffects(session)) {
       out.add(AnalysisExportKind.COMPARISON_EFFECTS);
     }
-    if (hasWideExcelData(session)) {
-      out.add(AnalysisExportKind.COMPARISON_WIDE_EXCEL);
-    }
+    // COMPARISON_WIDE_EXCEL removed from UI; Signal Excel uses GroupStatExcelExport.activeAnalysisSheets.
     return out;
   }
 
   public static boolean hasAnythingToExport() {
-    return !availableKinds().isEmpty();
+    return !availableKinds().isEmpty()
+        || org.baseplayer.analysis.groupstat.GroupStatExcelExport.hasActiveAnalysisSheets(sessionOrNull());
+  }
+
+  private static AnalysisSession sessionOrNull() {
+    try {
+      return AnalysisSession.get();
+    } catch (Exception ignored) {
+      return null;
+    }
   }
 
   /**
@@ -104,10 +111,6 @@ public final class AnalysisExportService {
       throw new IOException("No comparison or annotation rows to export.");
     }
     VariantTableExcelWriter.write(path, sheets, null);
-  }
-
-  private static boolean hasWideExcelData(AnalysisSession session) {
-    return session != null && !GroupStatExcelExport.sheetSourcesFromSession(session).isEmpty();
   }
 
   /** Ensure a path ends with the kind's extension (for single-file save dialogs). */

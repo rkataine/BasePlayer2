@@ -40,7 +40,7 @@ import javafx.beans.property.SimpleIntegerProperty;
  *
  * <p>Hit tests use breakpoints for structural SVs (primary {@code position} and
  * {@code svEnd} when present), not the full deleted/duplicated span. Point calls
- * and LOH regions still use a single position or the LOH interval.
+ * use a single position.
  */
 public final class BedVariantAnnotation {
 
@@ -332,8 +332,8 @@ public final class BedVariantAnnotation {
    * tracks. {@link Mode#ANNOTATE} tracks do not affect visibility.
    *
    * <p>Structural SVs: INTERSECT requires <em>both</em> breakpoints to hit the
-   * track; SUBTRACT hides if <em>either</em> breakpoint hits. LOH keeps span
-   * overlap; point calls use {@code position} only.
+   * track; SUBTRACT hides if <em>either</em> breakpoint hits. Point calls use
+   * {@code position} only.
    */
   public static boolean passes(VariantList list, VariantNode node) {
     if (list == null || node == null || !filterRunning) {
@@ -407,8 +407,7 @@ public final class BedVariantAnnotation {
 
   /**
    * Ordered unique feature names from {@code track} overlapping {@code node}
-   * (point = position; structural SV/CNV = breakpoints only; LOH =
-   * {@code [position, svEnd]}).
+   * (point = position; structural SV/CNV = breakpoints only).
    */
   public static List<String> overlappingFeatureNames(
       BedTrack track, String chromosome, VariantNode node) {
@@ -423,12 +422,7 @@ public final class BedVariantAnnotation {
       }
       return names.isEmpty() ? List.of() : List.copyOf(names);
     }
-    long start1 = node.position;
-    long end1 = node.position;
-    if (VariantTypeVisuals.isLohRegion(node.type) && node.svEnd > node.position) {
-      end1 = node.svEnd;
-    }
-    return overlappingFeatureNames(track, chromosome, start1, end1);
+    return overlappingFeatureNames(track, chromosome, node.position, node.position);
   }
 
   /**
@@ -538,12 +532,7 @@ public final class BedVariantAnnotation {
   }
 
   private static boolean overlapsQuery(List<BedFeature> features, VariantNode node) {
-    long start1 = node.position;
-    long end1 = node.position;
-    if (VariantTypeVisuals.isLohRegion(node.type) && node.svEnd > node.position) {
-      end1 = node.svEnd;
-    }
-    return overlapsAny(features, start1, end1);
+    return overlapsAny(features, node.position, node.position);
   }
 
   /** 1-based inclusive genomic interval vs BED 0-based half-open features. */

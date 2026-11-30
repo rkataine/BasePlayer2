@@ -166,7 +166,7 @@ public class AnalysisManagerWindow {
                 || org.baseplayer.analysis.source.BamMethylSource.trackHasMethylBam(track)
                 || org.baseplayer.analysis.source.BedScoreSource.firstBed(track) != null
                 || org.baseplayer.analysis.source.MappedTableValueSource.trackHasValueTable(track)
-                || org.baseplayer.analysis.source.AlleleCnLohValueSource.trackHasAlleleCn(track)) {
+                || org.baseplayer.analysis.source.MultiChannelMappedTableSource.trackHasAlleleCn(track)) {
                 return true;
             }
         }
@@ -174,7 +174,7 @@ public class AnalysisManagerWindow {
     }
 
     /**
-     * Open Analysis and focus the Signal tab (table / LOH / BigWig comparison).
+     * Open Analysis and focus the Signal tab (table / allele CN / BigWig comparison).
      * Safe when the window is already open.
      */
     public static void openForSignalAnalysis() {

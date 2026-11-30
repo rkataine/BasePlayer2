@@ -276,7 +276,6 @@ public class ProjectDocument {
     public Double valueMiddle;
     public Double valueMinAbsFromMiddle;
     public Integer valueMaxRows;
-    public Boolean valueLohOnly;
 
     // --- Signal Sample Comparison ---
     public Integer signalMinSharedSamples;

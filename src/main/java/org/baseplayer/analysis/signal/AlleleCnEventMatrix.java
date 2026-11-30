@@ -134,15 +134,7 @@ public final class AlleleCnEventMatrix {
           row.testName(),
           dir != SignalEventDirection.NONE ? dir.name() : row.direction()));
     }
-    return new GroupStatResult(
-        result.mode(),
-        result.groupIds(),
-        result.baselineGroupId(),
-        rows,
-        result.summary(),
-        result.methodStrip(),
-        result.signalChannels(),
-        result.channelValuesByUnit());
+    return result.withRows(rows, result.summary());
   }
 
   private static Set<SignalEventDirection> normalizeAllowed(

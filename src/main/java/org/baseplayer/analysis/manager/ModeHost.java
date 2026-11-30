@@ -50,7 +50,6 @@ public final class ModeHost {
             TabPane filterTabPane,
             Tab pointMutationsTab,
             Tab structuralVariantsTab,
-            Tab lohRegionsTab,
             SplitPane pointMainSplitPane,
             SplitPane svMainSplitPane,
             VBox svFiltersHost,
@@ -67,7 +66,8 @@ public final class ModeHost {
             Runnable scheduleImmediateFilterApply,
             Runnable scheduleSignalComparison,
             Runnable scheduleImmediateSignalComparison,
-            Runnable calculateLoh,
+            Runnable calculateInheritanceLoaded,
+            Runnable calculateInheritanceAll,
             Runnable annotateAll,
             Runnable reloadFiltered,
             Consumer<ControlFilesPanel> wireControlPanel,
@@ -115,6 +115,10 @@ public final class ModeHost {
     private GroupComparison svGroup;
     private MutationPatternHost pointPatterns;
     private MutationPatternHost svPatterns;
+    private InheritanceCallingPanel pointInheritance;
+    private InheritanceCallingPanel svInheritance;
+    private Tab pointInheritanceTab;
+    private Tab svInheritanceTab;
 
     private SignalModeTabs signal;
 
@@ -326,7 +330,6 @@ public final class ModeHost {
             cb.scheduleImmediateFilterApply(),
             cb.filterEvents()::isSuppressed);
         SampleComparisonPanel.wireApplyButton(svComp.getKey(), cb.scheduleImmediateFilterApply());
-        SampleComparisonPanel.wireCalculateLohButton(svComp.getKey(), cb.calculateLoh());
         svWorkspace.setComparison(svSampleComparisonPanel);
         Tab svComparisonTab = fixedTab(new Tab("Sample Comparison", svComp.getKey()));
 
@@ -355,10 +358,6 @@ public final class ModeHost {
         }
         if (structuralVariantsTab != null && !filterTabPane.getTabs().contains(structuralVariantsTab)) {
             filterTabPane.getTabs().add(structuralVariantsTab);
-        }
-        // LOH lives under Point results (beside Intergenic); hide until LOH mode is on.
-        if (nodes.lohRegionsTab() != null && resultsTabPane != null) {
-            resultsTabPane.getTabs().remove(nodes.lohRegionsTab());
         }
     }
 
@@ -453,6 +452,13 @@ public final class ModeHost {
         return allChromActionForToolPane(pointToolTabPane);
     }
 
+    /** Selected Point/SV tool-tab title (e.g. Sample Comparison, Inheritance, Group comparison). */
+    public String activeToolTabText() {
+        TabPane tools = isSvModeSelected() ? svToolTabPane : pointToolTabPane;
+        Tab tab = tools != null ? tools.getSelectionModel().getSelectedItem() : null;
+        return tab != null ? tab.getText() : null;
+    }
+
     public AnalysisMode activeMutationMode() {
         return isSvModeSelected() ? AnalysisMode.MUTATIONS_SV : AnalysisMode.MUTATIONS_POINT;
     }
@@ -469,6 +475,52 @@ public final class ModeHost {
             return svPatterns;
         }
         return pointPatterns;
+    }
+
+    /** Inheritance calling panel for the given Point/SV mode (null before install). */
+    public InheritanceCallingPanel inheritancePanel(AnalysisMode mode) {
+        return mode == AnalysisMode.MUTATIONS_SV ? svInheritance : pointInheritance;
+    }
+
+    /**
+     * Show the Inheritance tool tab only while some sample track carries a family / allele-CN
+     * tag (Mother, Father, Child, Parental, Marker); refresh its tagged-track summary.
+     */
+    public void updateInheritanceTabVisibility() {
+        boolean anyTagged = false;
+        for (org.baseplayer.samples.SampleTrack track : org.baseplayer.services.ServiceRegistry
+                .getInstance().getSampleRegistry().snapshotSampleTracks()) {
+            if (track == null) {
+                continue;
+            }
+            // Mother / Father / Child / Parental / Marker — the only SampleTag values today.
+            if (track.hasAnyTag()) {
+                anyTagged = true;
+                break;
+            }
+        }
+        setInheritanceTabVisible(pointToolTabPane, pointInheritanceTab, pointInheritance, anyTagged);
+        setInheritanceTabVisible(svToolTabPane, svInheritanceTab, svInheritance, anyTagged);
+        refreshMutationAllChromosomesButtons();
+    }
+
+    private static void setInheritanceTabVisible(
+            TabPane tools, Tab tab, InheritanceCallingPanel panel, boolean visible) {
+        if (tools == null || tab == null || panel == null) {
+            return;
+        }
+        if (visible) {
+            panel.refresh();
+            if (!tools.getTabs().contains(tab)) {
+                Tab comparison = ModeSplitChrome.findTabByText(tools, "Sample Comparison");
+                int index = comparison != null
+                    ? tools.getTabs().indexOf(comparison) + 1
+                    : tools.getTabs().size();
+                tools.getTabs().add(index, tab);
+            }
+        } else {
+            tools.getTabs().remove(tab);
+        }
     }
 
     public boolean isSvModeSelected() {
@@ -523,6 +575,13 @@ public final class ModeHost {
             AnalysisMode.MUTATIONS_SV,
             svWorkspace,
             svGroup);
+        pointInheritance = new InheritanceCallingPanel(
+            cb.calculateInheritanceLoaded(), cb.calculateInheritanceAll());
+        pointInheritanceTab = fixedTab(new Tab("Inheritance", pointInheritance));
+        svInheritance = new InheritanceCallingPanel(
+            cb.calculateInheritanceLoaded(), cb.calculateInheritanceAll());
+        svInheritanceTab = fixedTab(new Tab("Inheritance", svInheritance));
+        updateInheritanceTabVisibility();
         org.baseplayer.analysis.mutation.MutationGroupComparisonRunner.setAnnotateAllRunningCheck(
             busy::isAllChromosomeAnnotationRunning);
         refreshMutationAllChromosomesButtons();
@@ -642,10 +701,7 @@ public final class ModeHost {
      * Show/hide Point / SV tabs and repair selection. Caller should
      * {@link #syncSignalDatasetTabs} first when Signal tabs may have changed.
      */
-    public void updateModeTabVisibility(
-            VcfManager vcfManager,
-            Set<VcfVariantType> universe,
-            Consumer<VariantFilter> updateLoh) {
+    public void updateModeTabVisibility(Set<VcfVariantType> universe) {
         if (filterTabPane == null) {
             return;
         }
@@ -665,10 +721,6 @@ public final class ModeHost {
         boolean both = hasPoint && hasSv;
         setTabVisible(pointMutationsTab, hasPoint);
         setTabVisible(structuralVariantsTab, hasSv);
-        VariantFilter current = vcfManager != null ? vcfManager.getCurrentFilter() : null;
-        if (updateLoh != null) {
-            updateLoh.accept(current);
-        }
         // Keep mode chrome when Signal is present even if only one VCF class.
         int modeCount = filterTabPane.getTabs().size();
         applyModeChrome(both || modeCount > 1);
@@ -686,6 +738,7 @@ public final class ModeHost {
                 filterTabPane.getSelectionModel().select(structuralVariantsTab);
             }
         }
+        updateInheritanceTabVisibility();
     }
 
     /** When only one class is present, hide the outer Point|SV tab header. */

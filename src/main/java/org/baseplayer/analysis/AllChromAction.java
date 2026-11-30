@@ -2,7 +2,8 @@ package org.baseplayer.analysis;
 
 /**
  * Results-toolbar all-chromosomes action driven by the selected Analysis tool tab
- * (Filters → Annotate, Sample Comparison → Discover, Group comparison → Compare).
+ * (Filters → Annotate, Sample Comparison → Discover, Group comparison → Compare,
+ * Inheritance → Calculate).
  */
 public enum AllChromAction {
   ANNOTATE(
@@ -13,7 +14,10 @@ public enum AllChromAction {
       "Pattern discovery across all chromosomes; table shows significant markers only."),
   COMPARE(
       "Compare All Chromosomes",
-      "Group differential on every chromosome; table keeps statistically significant features only.");
+      "Group differential on every chromosome; table keeps statistically significant features only."),
+  CALCULATE(
+      "Calculate All Chromosomes",
+      "Inheritance / allele-CN calling across all chromosomes from sample tags.");
 
   private final String buttonText;
   private final String tooltip;
@@ -42,6 +46,9 @@ public enum AllChromAction {
     }
     if (t.equalsIgnoreCase("Sample Comparison")) {
       return DISCOVER;
+    }
+    if (t.equalsIgnoreCase("Inheritance")) {
+      return CALCULATE;
     }
     return ANNOTATE;
   }

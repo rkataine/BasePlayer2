@@ -22,17 +22,13 @@ public final class ThresholdFilter {
       return result;
     }
     if (!thresholds.isEnabled()) {
-      return new GroupStatResult(
-          result.mode(),
-          result.groupIds(),
-          result.baselineGroupId(),
+      return result.withRows(
           result.rows(),
           String.format(
               Locale.ROOT,
               "%s — %d rows (filter off)",
               result.summary(),
-              result.rows().size()),
-          result.methodStrip());
+              result.rows().size()));
     }
 
     List<GroupStatResult.Row> kept = new ArrayList<>();
@@ -58,13 +54,7 @@ public final class ThresholdFilter {
         kept.size(),
         result.rows().size(),
         activeCriteriaSummary(thresholds, kept.size(), beforeTopN));
-    return new GroupStatResult(
-        result.mode(),
-        result.groupIds(),
-        result.baselineGroupId(),
-        kept,
-        summary,
-        result.methodStrip());
+    return result.withRows(kept, summary);
   }
 
   public static boolean passes(GroupStatResult.Row row, DifferenceThresholds thresholds) {

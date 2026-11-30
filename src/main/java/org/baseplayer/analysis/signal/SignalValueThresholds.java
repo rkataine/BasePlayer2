@@ -13,7 +13,7 @@ public final class SignalValueThresholds {
   /** Inclusive upper bound when non-null. */
   private Double maxValue = null;
   /**
-   * Baseline / “middle” for near-baseline exclusion (e.g. 0 for LOH fraction,
+   * Baseline / “middle” for near-baseline exclusion (e.g. 1 for allele-CN diploid,
    * 2 for diploid total CN). Used with {@link #minAbsFromMiddle}.
    */
   private double middle = 0.0;
@@ -29,10 +29,10 @@ public final class SignalValueThresholds {
    */
   private int maxRows = 0;
   /**
-   * Allele-CN LOH mode: keep only units with value {@code > 0} (any LOH).
+   * Event-hit mode: keep only units with value {@code > 0} (a hit).
    * Independent of {@link #enabled} min/max cutoffs.
    */
-  private boolean lohOnly = false;
+  private boolean positiveOnly = false;
 
   public boolean isEnabled() {
     return enabled;
@@ -88,19 +88,19 @@ public final class SignalValueThresholds {
     this.maxRows = Math.max(0, maxRows);
   }
 
-  public boolean isLohOnly() {
-    return lohOnly;
+  public boolean isPositiveOnly() {
+    return positiveOnly;
   }
 
-  public void setLohOnly(boolean lohOnly) {
-    this.lohOnly = lohOnly;
+  public void setPositiveOnly(boolean positiveOnly) {
+    this.positiveOnly = positiveOnly;
   }
 
   public boolean passes(double value) {
     if (!Double.isFinite(value)) {
       return false;
     }
-    if (lohOnly && !(value > 0.0)) {
+    if (positiveOnly && !(value > 0.0)) {
       return false;
     }
     if (!enabled) {
@@ -137,17 +137,14 @@ public final class SignalValueThresholds {
     t.middle = middle;
     t.minAbsFromMiddle = minAbsFromMiddle;
     t.maxRows = maxRows;
-    t.lohOnly = lohOnly;
+    t.positiveOnly = positiveOnly;
     return t;
   }
 
   /** Legacy kind defaults (single-channel path). */
   public static SignalValueThresholds defaultsFor(SignalValueKind kind) {
     SignalValueThresholds t = new SignalValueThresholds();
-    if (kind == SignalValueKind.TABLE_LOH) {
-      t.lohOnly = true;
-      t.middle = 0.0;
-    } else if (kind == SignalValueKind.TABLE_VALUES) {
+    if (kind == SignalValueKind.TABLE_VALUES) {
       t.middle = 2.0;
     }
     return t;

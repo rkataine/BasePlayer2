@@ -30,15 +30,6 @@ class SignalDatasetNamingTest {
   }
 
   @Test
-  void legacyTableLohKindSuggestsLoh() {
-    Optional<String> name = SignalDatasetNaming.suggest(
-        List.of(),
-        SignalValueKind.TABLE_LOH,
-        List.of());
-    assertEquals(Optional.of("LOH"), name);
-  }
-
-  @Test
   void alleleCnChannelsSuggestAlleleCn() {
     SignalChannel minor = new SignalChannel(
         "minor", "Minor", SignalValueType.ALLELE_CN, null, new SignalValueThresholds());

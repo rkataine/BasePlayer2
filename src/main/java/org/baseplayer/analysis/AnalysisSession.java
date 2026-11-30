@@ -11,8 +11,10 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
+import org.baseplayer.analysis.allelecn.AlleleCnEvent;
 import org.baseplayer.samples.SampleTrack;
 import org.baseplayer.services.SampleRegistry;
+import org.baseplayer.utils.ChromosomeNames;
 
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.IntegerProperty;
@@ -52,6 +54,8 @@ public final class AnalysisSession {
   private final Map<AnalysisMode, FeatureValueMatrix> matrices = new EnumMap<>(AnalysisMode.class);
   private final IntegerProperty generation = new SimpleIntegerProperty(0);
   private final BooleanProperty showOnAggregate = new SimpleBooleanProperty(true);
+  /** Show allele-CN representative genotype (AA/BB/?) in annotation table and Excel. */
+  private final BooleanProperty showAlleleCnGenotype = new SimpleBooleanProperty(false);
   /** Group ids hidden from aggregate stack rows (clickable row labels). */
   private final Set<Integer> hiddenAggregateGroupIds = new HashSet<>();
   private AnalysisMode activeCanvasMode = AnalysisMode.SIGNAL;
@@ -81,6 +85,18 @@ public final class AnalysisSession {
       new EnumMap<>(AnalysisMode.class);
   private SignalSourceSpec signalSpec = new SignalSourceSpec();
   private final CopyOnWriteArrayList<Consumer<AnalysisSession>> listeners = new CopyOnWriteArrayList<>();
+
+  /**
+   * When allele-CN annotation is present, sample/master canvases paint Gain/Loss/LOH
+   * only where a kept gene×event locus overlaps (Sample Comparison + type filters).
+   * Volatile snapshot rebuilt with {@link #rebuildAlleleCnPaintKeepSet()}.
+   */
+  private volatile boolean alleleCnPaintGateActive;
+  private volatile List<AlleleCnPaintLocus> alleleCnPaintKeepLoci = List.of();
+
+  /** Gene×event locus retained in the filtered annotation (canvas paint gate). */
+  public record AlleleCnPaintLocus(
+      String chromKey, long start1Based, long end1Based, AlleleCnEvent event) {}
 
   private AnalysisSession() {}
 
@@ -116,6 +132,7 @@ public final class AnalysisSession {
     } else {
       resetActiveSignalBuffer();
     }
+    rebuildAlleleCnPaintKeepSet();
     generation.set(generation.get() + 1);
     notifyListeners();
   }
@@ -213,6 +230,7 @@ public final class AnalysisSession {
     } else {
       matrices.remove(AnalysisMode.SIGNAL);
     }
+    rebuildAlleleCnPaintKeepSet();
   }
 
   private void resetActiveSignalBuffer() {
@@ -231,6 +249,7 @@ public final class AnalysisSession {
     minMeanPrefilter = 0;
     lastPatternResult = null;
     signalSpec = new SignalSourceSpec();
+    clearAlleleCnPaintKeepSet();
   }
 
   public IntegerProperty generationProperty() {
@@ -247,6 +266,19 @@ public final class AnalysisSession {
 
   public void setShowOnAggregate(boolean show) {
     showOnAggregate.set(show);
+    notifyListeners();
+  }
+
+  public BooleanProperty showAlleleCnGenotypeProperty() {
+    return showAlleleCnGenotype;
+  }
+
+  public boolean isShowAlleleCnGenotype() {
+    return showAlleleCnGenotype.get();
+  }
+
+  public void setShowAlleleCnGenotype(boolean show) {
+    showAlleleCnGenotype.set(show);
     notifyListeners();
   }
 
@@ -331,6 +363,7 @@ public final class AnalysisSession {
         ? valueThresholds.copy()
         : new SignalValueThresholds();
     refilterAnnotation();
+    rebuildAlleleCnPaintKeepSet();
     generation.set(generation.get() + 1);
     notifyListeners();
   }
@@ -348,6 +381,7 @@ public final class AnalysisSession {
   /** Re-apply allele-CN type filters + Sample Comparison without recollecting. */
   public synchronized void refilterSignalAnnotation() {
     refilterAnnotation();
+    rebuildAlleleCnPaintKeepSet();
     stashActiveSlice();
     generation.set(generation.get() + 1);
     notifyListeners();
@@ -607,6 +641,7 @@ public final class AnalysisSession {
     filteredResults.remove(mode);
     annotationResult = annotation;
     filteredAnnotationResult = applyAnnotationViewFilters(annotation);
+    rebuildAlleleCnPaintKeepSet();
     activeCanvasMode = mode;
     maybeInferScaleFromGrid();
     stashActiveSlice();
@@ -644,6 +679,7 @@ public final class AnalysisSession {
   public synchronized void setSignalComparison(SignalComparisonSettings settings) {
     this.signalComparison = settings != null ? settings.copy() : new SignalComparisonSettings();
     filteredAnnotationResult = applySignalSampleComparison(annotationResult);
+    rebuildAlleleCnPaintKeepSet();
     // Group results must be re-Run; clear stale comparison rows for Signal.
     results.remove(AnalysisMode.SIGNAL);
     filteredResults.remove(AnalysisMode.SIGNAL);
@@ -715,7 +751,7 @@ public final class AnalysisSession {
   /** Event matrix: present = hit (value &gt; 0); Sample Comparison on gene×event units. */
   private FeatureValueMatrix filterEventMatrixForComparison(FeatureValueMatrix events) {
     SignalValueThresholds hitOnly = new SignalValueThresholds();
-    hitOnly.setLohOnly(true);
+    hitOnly.setPositiveOnly(true);
     return SignalComparisonFilter.filterMatrixUnits(
         events, signalComparison, signalRoster(events), null, null, hitOnly);
   }
@@ -773,8 +809,130 @@ public final class AnalysisSession {
     lastPatternResult = null;
     mutationPatternResults.clear();
     hiddenAggregateGroupIds.clear();
+    clearAlleleCnPaintKeepSet();
     generation.set(generation.get() + 1);
     notifyListeners();
+  }
+
+  /**
+   * Allele-CN paint classifier for sample/master canvases: applies Sample Comparison
+   * and event-type filters via the kept annotation loci.
+   * <ul>
+   *   <li>{@link AlleleCnEvent#NONE} — true diploid; always paints</li>
+   *   <li>GAIN/LOSS/LOH — paint when kept</li>
+   *   <li>{@code null} — gated out; do not paint (never recolor as diploid)</li>
+   * </ul>
+   */
+  public AlleleCnEvent alleleCnEventForPaint(
+      String chromosome, long start1Based, long end1Based, Double minorCn, Double majorCn) {
+    AlleleCnEvent event = AlleleCnEvent.fromAlleleCn(minorCn, majorCn);
+    if (event == AlleleCnEvent.NONE) {
+      return AlleleCnEvent.NONE;
+    }
+    return alleleCnEventVisibleInView(chromosome, start1Based, end1Based, event)
+        ? event
+        : null;
+  }
+
+  /**
+   * True when a Gain/Loss/LOH segment may paint (overlaps a kept gene×event locus, or
+   * the paint gate is inactive).
+   */
+  public boolean alleleCnEventVisibleInView(
+      String chromosome, long start1Based, long end1Based, AlleleCnEvent event) {
+    if (event == null || event == AlleleCnEvent.NONE) {
+      return true;
+    }
+    if (!alleleCnPaintGateActive) {
+      return true;
+    }
+    List<AlleleCnPaintLocus> kept = alleleCnPaintKeepLoci;
+    if (kept == null || kept.isEmpty()) {
+      return false;
+    }
+    String chromKey = ChromosomeNames.key(chromosome);
+    if (chromKey == null || chromKey.isBlank()) {
+      return false;
+    }
+    long start = Math.min(start1Based, end1Based);
+    long end = Math.max(start1Based, end1Based);
+    for (AlleleCnPaintLocus loc : kept) {
+      if (loc == null || loc.event() != event) {
+        continue;
+      }
+      if (loc.chromKey() == null || !loc.chromKey().equals(chromKey)) {
+        continue;
+      }
+      if (loc.end1Based() < start || loc.start1Based() > end) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Package-visible for tests. */
+  List<AlleleCnPaintLocus> alleleCnPaintKeepLociSnapshot() {
+    return alleleCnPaintKeepLoci;
+  }
+
+  boolean isAlleleCnPaintGateActive() {
+    return alleleCnPaintGateActive;
+  }
+
+  private void clearAlleleCnPaintKeepSet() {
+    alleleCnPaintGateActive = false;
+    alleleCnPaintKeepLoci = List.of();
+  }
+
+  /**
+   * Rebuild canvas keep-set from the filtered allele-CN annotation.
+   * Inactive when not allele-CN or no annotation rows.
+   */
+  private void rebuildAlleleCnPaintKeepSet() {
+    GroupStatResult ann =
+        filteredAnnotationResult != null ? filteredAnnotationResult : annotationResult;
+    boolean alleleCn = signalSpec != null
+        && signalSpec.hasChannels()
+        && SignalChannels.isAlleleCnOnly(signalSpec.getChannels());
+    if (!alleleCn || ann == null || ann.rows() == null || ann.rows().isEmpty()) {
+      clearAlleleCnPaintKeepSet();
+      return;
+    }
+    List<AlleleCnPaintLocus> kept = new ArrayList<>();
+    for (GroupStatResult.Row row : ann.rows()) {
+      if (row == null) {
+        continue;
+      }
+      AlleleCnEvent event = alleleCnEventFromDirection(row.direction());
+      if (event == AlleleCnEvent.NONE) {
+        continue;
+      }
+      String chromKey = ChromosomeNames.key(row.chromosome());
+      if (chromKey == null || chromKey.isBlank()) {
+        continue;
+      }
+      long start = row.start1Based();
+      long end = row.end1Based();
+      if (end < start) {
+        long tmp = start;
+        start = end;
+        end = tmp;
+      }
+      kept.add(new AlleleCnPaintLocus(chromKey, start, end, event));
+    }
+    alleleCnPaintGateActive = true;
+    alleleCnPaintKeepLoci = List.copyOf(kept);
+  }
+
+  private static AlleleCnEvent alleleCnEventFromDirection(String direction) {
+    SignalEventDirection dir = SignalEventDirection.parseRowDirection(direction);
+    return switch (dir) {
+      case GAIN -> AlleleCnEvent.GAIN;
+      case LOSS -> AlleleCnEvent.LOSS;
+      case LOH -> AlleleCnEvent.LOH;
+      case NONE -> AlleleCnEvent.NONE;
+    };
   }
 
   private void refilterAll() {
@@ -810,6 +968,7 @@ public final class AnalysisSession {
    */
   public synchronized void refilterAnnotationForVisibility() {
     refilterAnnotation();
+    rebuildAlleleCnPaintKeepSet();
     refilterAll();
     stashActiveSlice();
     generation.set(generation.get() + 1);

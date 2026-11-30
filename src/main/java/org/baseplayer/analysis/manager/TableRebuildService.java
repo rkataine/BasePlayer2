@@ -10,7 +10,6 @@ import org.baseplayer.variant.VariantTypeVisuals;
 import org.baseplayer.variant.VcfVariantType;
 import org.baseplayer.variant.annotation.VariantAnnotation;
 import org.baseplayer.variant.annotation.VariantEffect;
-import org.baseplayer.variant.ui.components.LohVariantTable;
 import org.baseplayer.variant.ui.components.SvVariantTable;
 import org.baseplayer.variant.ui.components.VariantTable;
 
@@ -23,7 +22,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
- * Worker-side Point / SV / LOH table row construction for Analysis Manager.
+ * Worker-side Point / SV table row construction for Analysis Manager.
  * Scene-graph binding stays in the shell controller.
  */
 public final class TableRebuildService {
@@ -37,12 +36,10 @@ public final class TableRebuildService {
         List<VariantTable.TableRow> intergenic,
         List<VariantTable.TableRow> svAll,
         Map<VcfVariantType, List<VariantTable.TableRow>> svByType,
-        List<VariantTable.TableRow> lohAll,
-        Map<VcfVariantType, List<VariantTable.TableRow>> lohByType,
         boolean redrawCanvases) {}
 
     /**
-     * Build Point/SV/LOH row lists from cached chromosomes. Must not touch the scene graph.
+     * Build Point/SV row lists from cached chromosomes. Must not touch the scene graph.
      *
      * @param stageSink optional progress suffix updater (nullable)
      * @param progressSink optional LoadingManager-style progress (nullable)
@@ -60,11 +57,6 @@ public final class TableRebuildService {
         Map<VcfVariantType, List<VariantTable.TableRow>> svByType = new EnumMap<>(VcfVariantType.class);
         for (VcfVariantType type : SvVariantTable.TYPE_ORDER) {
             svByType.put(type, new ArrayList<>());
-        }
-        List<VariantTable.TableRow> lohAll = new ArrayList<>();
-        Map<VcfVariantType, List<VariantTable.TableRow>> lohByType = new EnumMap<>(VcfVariantType.class);
-        for (VcfVariantType type : LohVariantTable.TYPE_ORDER) {
-            lohByType.put(type, new ArrayList<>());
         }
 
         try {
@@ -106,17 +98,11 @@ public final class TableRebuildService {
                     progress.beginChrom(index, sourceChromosome, variants.size());
                 }
 
-                // Basic visible-chain rebuild only. LOH regions come from Calculate LOH.
-                if (!filterSnapshot.isLohMode()) {
-                    variants.clearLohRegions();
-                }
                 variants.ensureVisibleChain(filterSnapshot);
 
                 if (progress != null) {
                     progress.setStage("Building tables", 0.98, 1.0);
                 }
-                appendLohTableRows(
-                    sourceChromosome, variants, filterSnapshot, lohAll, lohByType);
                 appendVisibleChainTableRows(
                     sourceChromosome, variants, filterSnapshot,
                     coding, intronic, intergenic, svAll, svByType);
@@ -130,69 +116,11 @@ public final class TableRebuildService {
             }
             return new TableRebuildResult(
                 filterSnapshot,
-                coding, intronic, intergenic, svAll, svByType, lohAll, lohByType, reportProgress);
+                coding, intronic, intergenic, svAll, svByType, reportProgress);
         } catch (Throwable t) {
             System.err.println("Variant table rebuild failed: " + t.getMessage());
             t.printStackTrace();
             return null;
-        }
-    }
-
-    public static void appendLohTableRows(
-            String sourceChromosome,
-            VariantList variants,
-            VariantFilter filterSnapshot,
-            List<VariantTable.TableRow> lohAll,
-            Map<VcfVariantType, List<VariantTable.TableRow>> lohByType) {
-        for (VariantNode region : variants.getLohRegions()) {
-            if (region == null || !VariantTypeVisuals.isLohRegion(region.type)) {
-                continue;
-            }
-            int passSamples = 0;
-            for (VariantNode.SampleCall call : region.getSamples()) {
-                if (filterSnapshot.passesSampleDisplay(region, call)) {
-                    passSamples++;
-                }
-            }
-            if (passSamples <= 0) {
-                continue;
-            }
-            List<String> genes = List.of();
-            if (region.annotation != null
-                    && region.annotation.overlappingGenes() != null
-                    && !region.annotation.overlappingGenes().isEmpty()) {
-                genes = region.annotation.overlappingGenes();
-            } else if (region.annotation != null
-                    && region.annotation.geneName() != null
-                    && !region.annotation.geneName().isBlank()) {
-                genes = List.of(region.annotation.geneName());
-            }
-            if (genes.isEmpty()) {
-                VariantTable.TableRow row = new VariantTable.TableRow(sourceChromosome, region);
-                lohAll.add(row);
-                List<VariantTable.TableRow> bucket = lohByType.get(region.type);
-                if (bucket != null) {
-                    bucket.add(row);
-                }
-            } else {
-                GeneBiotypeVisibility biotypes = GeneBiotypeVisibility.get();
-                for (String gene : genes) {
-                    if (gene == null || gene.isBlank()) {
-                        continue;
-                    }
-                    String trimmed = gene.trim();
-                    if (!biotypes.isVisibleGeneName(trimmed)) {
-                        continue;
-                    }
-                    VariantTable.TableRow row = new VariantTable.TableRow(
-                        sourceChromosome, region, List.of(trimmed));
-                    lohAll.add(row);
-                    List<VariantTable.TableRow> bucket = lohByType.get(region.type);
-                    if (bucket != null) {
-                        bucket.add(row);
-                    }
-                }
-            }
         }
     }
 

@@ -38,13 +38,7 @@ public final class GeneVisibilityFilter {
         result.summary(),
         kept.size(),
         result.rows().size());
-    return new GroupStatResult(
-        result.mode(),
-        result.groupIds(),
-        result.baselineGroupId(),
-        kept,
-        summary,
-        result.methodStrip());
+    return result.withRows(kept, summary);
   }
 
   static boolean passes(GroupStatResult.Row row, GeneBiotypeVisibility visibility) {

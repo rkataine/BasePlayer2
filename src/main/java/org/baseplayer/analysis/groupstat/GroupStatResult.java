@@ -274,6 +274,8 @@ public final class GroupStatResult {
   private final List<SignalChannel> signalChannels;
   /** unitId → channelId → cohort/sample mean for annotation columns. */
   private final Map<String, Map<String, Double>> channelValuesByUnit;
+  /** unitId → representative genotype text (AA/BB/? or semicolon-joined per sample). */
+  private final Map<String, String> genotypesByUnit;
 
   public GroupStatResult(
       AnalysisMode mode,
@@ -281,7 +283,7 @@ public final class GroupStatResult {
       Integer baselineGroupId,
       List<Row> rows,
       String summary) {
-    this(mode, groupIds, baselineGroupId, rows, summary, null, List.of(), Map.of());
+    this(mode, groupIds, baselineGroupId, rows, summary, null, List.of(), Map.of(), Map.of());
   }
 
   public GroupStatResult(
@@ -291,7 +293,7 @@ public final class GroupStatResult {
       List<Row> rows,
       String summary,
       String methodStrip) {
-    this(mode, groupIds, baselineGroupId, rows, summary, methodStrip, List.of(), Map.of());
+    this(mode, groupIds, baselineGroupId, rows, summary, methodStrip, List.of(), Map.of(), Map.of());
   }
 
   public GroupStatResult(
@@ -303,6 +305,28 @@ public final class GroupStatResult {
       String methodStrip,
       List<SignalChannel> signalChannels,
       Map<String, Map<String, Double>> channelValuesByUnit) {
+    this(
+        mode,
+        groupIds,
+        baselineGroupId,
+        rows,
+        summary,
+        methodStrip,
+        signalChannels,
+        channelValuesByUnit,
+        Map.of());
+  }
+
+  public GroupStatResult(
+      AnalysisMode mode,
+      List<Integer> groupIds,
+      Integer baselineGroupId,
+      List<Row> rows,
+      String summary,
+      String methodStrip,
+      List<SignalChannel> signalChannels,
+      Map<String, Map<String, Double>> channelValuesByUnit,
+      Map<String, String> genotypesByUnit) {
     this.mode = mode;
     this.groupIds = groupIds != null ? List.copyOf(groupIds) : List.of();
     this.baselineGroupId = baselineGroupId;
@@ -313,7 +337,24 @@ public final class GroupStatResult {
     this.channelValuesByUnit = channelValuesByUnit != null
         ? Map.copyOf(channelValuesByUnit)
         : Map.of();
+    this.genotypesByUnit = genotypesByUnit != null
+        ? Map.copyOf(genotypesByUnit)
+        : Map.of();
     this.createdAtMs = System.currentTimeMillis();
+  }
+
+  /** Copy with new rows/summary, preserving channel and genotype metadata. */
+  public GroupStatResult withRows(List<Row> newRows, String newSummary) {
+    return new GroupStatResult(
+        mode,
+        groupIds,
+        baselineGroupId,
+        newRows,
+        newSummary,
+        methodStrip,
+        signalChannels,
+        channelValuesByUnit,
+        genotypesByUnit);
   }
 
   public AnalysisMode mode() {
@@ -351,6 +392,22 @@ public final class GroupStatResult {
 
   public Map<String, Map<String, Double>> channelValuesByUnit() {
     return channelValuesByUnit;
+  }
+
+  public Map<String, String> genotypesByUnit() {
+    return genotypesByUnit;
+  }
+
+  public String genotypeFor(String unitId) {
+    if (unitId == null || genotypesByUnit.isEmpty()) {
+      return null;
+    }
+    String gt = genotypesByUnit.get(unitId);
+    return gt != null && !gt.isBlank() ? gt : null;
+  }
+
+  public boolean hasGenotypes() {
+    return !genotypesByUnit.isEmpty();
   }
 
   public Double channelValue(String unitId, String channelId) {

@@ -78,10 +78,9 @@ public final class ThreadRunner {
   /**
    * Submit a blocking {@link Supplier} to the thread pool.
    *
-   * <p>The task is registered immediately. {@code onSuccess} is called on the
-   * FX thread if the task completes without being cancelled; the task is then
-   * automatically removed from the active list. If the supplier throws an
-   * exception the task is silently completed (removed from the list).
+   * <p>The task is registered immediately. On finish (unless cancelled), the task
+   * is completed first so the loading popup clears, then {@code onSuccess} runs
+   * on the FX thread. If the supplier throws, the task is still completed.
    *
    * <p>The {@code onSuccess} consumer receives {@code null} if the supplier
    * returned {@code null} or threw an exception — callers should check for null.
@@ -143,16 +142,18 @@ public final class ThreadRunner {
       final T finalResult = result;
       if (!task.isCancelled()) {
         try {
+          // Complete before onSuccess so LoadingPopup / busy chrome always clear
+          // even when onSuccess blocks (Alert.showAndWait, AppDialog, …).
           Platform.runLater(() -> {
+            task.complete();
+            if (task.isCancelled()) {
+              return;
+            }
             try {
-              if (!task.isCancelled()) {
-                onSuccess.accept(finalResult);
-              }
+              onSuccess.accept(finalResult);
             } catch (Exception e) {
               System.err.println("ThreadRunner [" + description + "] onSuccess callback failed: " + e.getMessage());
               e.printStackTrace();
-            } finally {
-              task.complete();
             }
           });
         } catch (Exception e) {

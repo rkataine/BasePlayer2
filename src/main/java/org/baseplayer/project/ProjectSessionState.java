@@ -151,6 +151,22 @@ public final class ProjectSessionState {
     notifyListeners();
   }
 
+  /**
+   * Bind a scratch project file without clearing dirty or changing the display name
+   * away from Untitled. Used when derived artifacts need a project directory before Save.
+   */
+  public void bindScratchFile(Path projectFile) {
+    if (projectFile == null) {
+      return;
+    }
+    this.file = projectFile;
+    if (this.name == null || this.name.isBlank()) {
+      this.name = "Untitled";
+    }
+    getDocument().name = this.name;
+    notifyListeners();
+  }
+
   public void clearSession() {
     this.file = null;
     this.name = "Untitled";

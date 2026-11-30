@@ -3,7 +3,7 @@ package org.baseplayer.samples;
 import javafx.scene.paint.Color;
 
 /**
- * Fixed sample tags for within-group comparison (trio inheritance, LOH markers).
+ * Fixed sample tags for within-group comparison (trio inheritance, allele-CN markers).
  * A track may hold zero or more tags; comparison resolves members by tag inside each group.
  */
 public enum SampleTag {
@@ -26,12 +26,12 @@ public enum SampleTag {
       "Parental",
       "P",
       Color.web("#f4d03f"),
-      "Heterozygous reference for LOH — other group members become Child."),
+      "Heterozygous reference for allele-CN calling — other group members become Child."),
   MARKER(
       "Marker",
       "K",
       Color.web("#af7ac5"),
-      "Extra heterozygous marker sample for LOH comparison.");
+      "Extra heterozygous marker sample for allele-CN calling.");
 
   private final String displayName;
   private final String shortLabel;
@@ -71,7 +71,7 @@ public enum SampleTag {
   }
 
   /**
-   * {@code PARENTAL} and {@code MARKER} share LOH / heterozygous-reference semantics.
+   * {@code PARENTAL} and {@code MARKER} share heterozygous-reference semantics for allele-CN calling.
    */
   public boolean isMarkerLike() {
     return this == PARENTAL || this == MARKER;

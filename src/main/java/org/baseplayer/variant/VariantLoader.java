@@ -1077,8 +1077,8 @@ public class VariantLoader {
         Boolean isHomRef = (Boolean) gtMap.get("isHomRef");
         Boolean isNoCall = (Boolean) gtMap.get("isNoCall");
 
-        // Skip HomRef / NoCall at load. In LOH mode, missing calls at marker-het
-        // sites are treated as implied AA at compare/display time (not stored).
+        // Skip HomRef / NoCall at load. In allele-CN mode, missing calls at marker-het
+        // sites are treated as implied HomRef at compare/display time (not stored).
         if (Boolean.TRUE.equals(isNoCall) || Boolean.TRUE.equals(isHomRef)) {
             return null;
         }

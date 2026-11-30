@@ -10,7 +10,8 @@ public enum MappedTableColumnRole {
   MAJOR_CN("Major allele CN"),
   SAMPLE("Sample"),
   TOTAL_CN("Total CN"),
-  SCORE("Score");
+  SCORE("Score"),
+  GENOTYPE("Genotype");
 
   private final String label;
 

@@ -670,7 +670,7 @@ public final class AnalysisResultStore {
         out.writeDouble(thr.getMiddle());
         out.writeDouble(thr.getMinAbsFromMiddle());
         out.writeInt(thr.getMaxRows());
-        out.writeBoolean(thr.isLohOnly());
+        out.writeBoolean(thr.isPositiveOnly());
       }
     }
   }
@@ -700,7 +700,7 @@ public final class AnalysisResultStore {
         thr.setMiddle(in.readDouble());
         thr.setMinAbsFromMiddle(in.readDouble());
         thr.setMaxRows(in.readInt());
-        thr.setLohOnly(in.readBoolean());
+        thr.setPositiveOnly(in.readBoolean());
       }
       out.add(new SignalChannel(id, label, type, role, thr));
     }

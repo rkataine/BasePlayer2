@@ -168,8 +168,15 @@ public class FileCommands {
       file = new File(file.getParentFile(), file.getName() + ".bpproj");
     }
     UserPreferences.setLastDirectory("JSON", file.getParentFile());
+    Path target = file.toPath();
+    try {
+      org.baseplayer.project.ProjectPaths.promoteScratchTo(target);
+    } catch (Exception ex) {
+      showError("Could not move scratch project files", ex.getMessage());
+      return;
+    }
     ProjectService.saveAsync(
-        file.toPath(),
+        target,
         null,
         e -> showError("Could not save project", e != null ? e.getMessage() : null));
   }

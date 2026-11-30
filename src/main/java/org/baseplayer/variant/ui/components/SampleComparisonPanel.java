@@ -38,7 +38,7 @@ import javafx.util.Pair;
 
 /**
  * Sample Comparison tab: shared-sample range, gene/window mode, and fixed tag roles.
- * VCF mode includes HET/HOM + LOH presets; Signal mode is presence/absence only.
+ * VCF mode includes HET/HOM + Allele CN / markers presets; Signal mode is presence/absence only.
  */
 public class SampleComparisonPanel {
 
@@ -53,7 +53,6 @@ public class SampleComparisonPanel {
       Button refreshComparisonGroupsButton,
       RadioButton presentMatchAllRadio,
       RadioButton presentMatchAnyRadio,
-      Button calculateLohButton,
       /** Signal only: host for differential Run/thresholds below shared-events slider. */
       VBox differentialHost) {}
 
@@ -68,7 +67,7 @@ public class SampleComparisonPanel {
   /** Window bp last committed via Apply / load — not live field text. */
   private int appliedComparisonWindowBp = 0;
   /**
-   * When true (Signal): only Ignore / Present / Absent roles; no HET/HOM or LOH presets.
+   * When true (Signal): only Ignore / Present / Absent roles; no HET/HOM or allele-CN presets.
    * Genotype roles coerce to Present on write.
    */
   private boolean presenceOnly;
@@ -95,7 +94,7 @@ public class SampleComparisonPanel {
   }
 
   /**
-   * Signal Sample Comparison: event presence only (no genotype / inheritance LOH chrome).
+   * Signal Sample Comparison: event presence only (no genotype / inheritance chrome).
    * Call after {@link #install} when the panel backs Signal, not VCF.
    */
   public void configurePresenceOnlyForSignal() {
@@ -109,10 +108,6 @@ public class SampleComparisonPanel {
       if (nodes.geneLevelComparisonCheckBox() != null) {
         nodes.geneLevelComparisonCheckBox().setTooltip(new Tooltip(
             "Gene-level: count samples that share an event on the same gene."));
-      }
-      if (nodes.calculateLohButton() != null) {
-        nodes.calculateLohButton().setVisible(false);
-        nodes.calculateLohButton().setManaged(false);
       }
     }
     updateCommonVariantsHelpLabel();
@@ -343,7 +338,18 @@ public class SampleComparisonPanel {
     }
 
     updateGroupComparisonSummaryLabel();
-    updateCalculateLohButton();
+  }
+
+  /**
+   * Replace tag roles (e.g. from the Inheritance tab) and rebuild the tag rows. Does not fire
+   * change callbacks — the caller schedules the filter apply.
+   */
+  public void applyTagRoles(Map<SampleTag, VariantFilter.GroupRole> roles) {
+    comparisonTagRoles.clear();
+    if (roles != null) {
+      comparisonTagRoles.putAll(roles);
+    }
+    refreshGroups();
   }
 
   public void setControlsLocked(boolean locked) {
@@ -362,31 +368,6 @@ public class SampleComparisonPanel {
     if (nodes.presentMatchAllRadio() != null) nodes.presentMatchAllRadio().setDisable(locked);
     if (nodes.presentMatchAnyRadio() != null) nodes.presentMatchAnyRadio().setDisable(locked);
     if (nodes.comparisonGroupsContainer() != null) nodes.comparisonGroupsContainer().setDisable(locked);
-    updateCalculateLohButton(locked);
-  }
-
-  /** Enable Calculate LOH when Parental/Marker HET + Child HOM roles are set. */
-  public void updateCalculateLohButton() {
-    updateCalculateLohButton(false);
-  }
-
-  private void updateCalculateLohButton(boolean controlsLocked) {
-    if (nodes == null || nodes.calculateLohButton() == null) {
-      return;
-    }
-    if (presenceOnly) {
-      nodes.calculateLohButton().setVisible(false);
-      nodes.calculateLohButton().setManaged(false);
-      return;
-    }
-    VariantFilter probe = new VariantFilter();
-    writeTo(probe);
-    boolean lohReady = probe.isLohMode();
-    nodes.calculateLohButton().setDisable(controlsLocked || !lohReady);
-    nodes.calculateLohButton().setTooltip(new Tooltip(
-        lohReady
-            ? "Build LOH AA/BB region spans from parental/marker hets (on demand)"
-            : "Set Parental/Marker = heterozygous and Child = homozygous, then Calculate"));
   }
 
   private void setupBindings() {
@@ -509,7 +490,7 @@ public class SampleComparisonPanel {
 
     ComboBox<String> presetBox = presenceOnly
         ? AppComboBox.create("—", "De novo", "Maternal", "Paternal")
-        : AppComboBox.create("—", "De novo", "Maternal", "Paternal", "LOH / markers");
+        : AppComboBox.create("—", "De novo", "Maternal", "Paternal", "Allele CN / markers");
     presetBox.setValue("—");
     presetBox.setPrefWidth(140);
     presetBox.valueProperty().addListener((obs, oldVal, newVal) -> {
@@ -526,42 +507,54 @@ public class SampleComparisonPanel {
 
   private void applyRolePreset(String preset) {
     comparisonTagRoles.clear();
-    switch (preset) {
-      case "De novo" -> {
-        comparisonTagRoles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
-        comparisonTagRoles.put(SampleTag.MOTHER, VariantFilter.GroupRole.ABSENT);
-        comparisonTagRoles.put(SampleTag.FATHER, VariantFilter.GroupRole.ABSENT);
-      }
-      case "Maternal" -> {
-        comparisonTagRoles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
-        comparisonTagRoles.put(SampleTag.MOTHER, VariantFilter.GroupRole.PRESENT);
-        comparisonTagRoles.put(SampleTag.FATHER, VariantFilter.GroupRole.ABSENT);
-      }
-      case "Paternal" -> {
-        comparisonTagRoles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
-        comparisonTagRoles.put(SampleTag.FATHER, VariantFilter.GroupRole.PRESENT);
-        comparisonTagRoles.put(SampleTag.MOTHER, VariantFilter.GroupRole.ABSENT);
-      }
-      case "LOH / markers" -> {
-        if (presenceOnly) {
-          break;
-        }
-        // Parental het + Child hom is enough for LOH. Marker is optional and only
-        // applied when the project actually has Marker-tagged tracks — an empty
-        // Marker cohort would otherwise fail PresentMatchMode.ALL and hide all sites.
-        comparisonTagRoles.put(SampleTag.PARENTAL, VariantFilter.GroupRole.HETEROZYGOUS);
-        comparisonTagRoles.put(SampleTag.CHILD, VariantFilter.GroupRole.HOMOZYGOUS);
-        SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
-        if (countTracksWithTag(registry, SampleTag.MARKER) > 0) {
-          comparisonTagRoles.put(SampleTag.MARKER, VariantFilter.GroupRole.HETEROZYGOUS);
-        }
-      }
-      default -> { /* no-op */ }
+    if (!presenceOnly || !"Allele CN / markers".equals(preset)) {
+      comparisonTagRoles.putAll(presetRoles(preset));
     }
     refreshGroups();
     if (!isSuppressing()) {
       fireImmediate();
     }
+  }
+
+  /**
+   * Tag roles for a named preset ("De novo", "Maternal", "Paternal", "Allele CN / markers").
+   * Shared with the Inheritance tab. Marker is only included for allele CN when the project
+   * actually has Marker-tagged tracks — an empty Marker cohort would otherwise fail
+   * {@code PresentMatchMode.ALL} and hide all sites.
+   */
+  public static Map<SampleTag, VariantFilter.GroupRole> presetRoles(String preset) {
+    Map<SampleTag, VariantFilter.GroupRole> roles = new EnumMap<>(SampleTag.class);
+    if (preset == null) {
+      return roles;
+    }
+    switch (preset) {
+      case "De novo" -> {
+        roles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
+        roles.put(SampleTag.MOTHER, VariantFilter.GroupRole.ABSENT);
+        roles.put(SampleTag.FATHER, VariantFilter.GroupRole.ABSENT);
+      }
+      case "Maternal" -> {
+        roles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
+        roles.put(SampleTag.MOTHER, VariantFilter.GroupRole.PRESENT);
+        roles.put(SampleTag.FATHER, VariantFilter.GroupRole.ABSENT);
+      }
+      case "Paternal" -> {
+        roles.put(SampleTag.CHILD, VariantFilter.GroupRole.PRESENT);
+        roles.put(SampleTag.FATHER, VariantFilter.GroupRole.PRESENT);
+        roles.put(SampleTag.MOTHER, VariantFilter.GroupRole.ABSENT);
+      }
+      case "Allele CN / markers" -> {
+        // Parental het + Child hom is enough for allele-CN calling.
+        roles.put(SampleTag.PARENTAL, VariantFilter.GroupRole.HETEROZYGOUS);
+        roles.put(SampleTag.CHILD, VariantFilter.GroupRole.HOMOZYGOUS);
+        SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+        if (countTracksWithTag(registry, SampleTag.MARKER) > 0) {
+          roles.put(SampleTag.MARKER, VariantFilter.GroupRole.HETEROZYGOUS);
+        }
+      }
+      default -> { /* no-op */ }
+    }
+    return roles;
   }
 
   private HBox buildComparisonTagRow(SampleTag tag, int memberCount) {
@@ -609,7 +602,6 @@ public class SampleComparisonPanel {
         comparisonTagRoles.put(tag, role);
       }
       updateGroupComparisonSummaryLabel();
-      updateCalculateLohButton();
       if (!isSuppressing()) {
         fireImmediate();
       }
@@ -697,13 +689,13 @@ public class SampleComparisonPanel {
           presenceOnly ? "No event tag constraints" : "No tag constraints");
       return;
     }
-    boolean lohMode = !presenceOnly && !heterozygous.isEmpty() && !homozygous.isEmpty();
+    boolean alleleCnMode = !presenceOnly && !heterozygous.isEmpty() && !homozygous.isEmpty();
     StringBuilder sb = new StringBuilder();
     String presentJoiner =
         selectedPresentMatchMode() == VariantFilter.PresentMatchMode.ANY ? " or " : " and ";
-    if (lohMode) {
-      sb.append("LOH: het ").append(String.join(presentJoiner, heterozygous))
-          .append(" → hom AA/BB ").append(String.join(presentJoiner, homozygous));
+    if (alleleCnMode) {
+      sb.append("Allele CN: het ").append(String.join(presentJoiner, heterozygous))
+          .append(" → hom ").append(String.join(presentJoiner, homozygous));
     } else if (!presenceOnly) {
       if (!heterozygous.isEmpty()) {
         sb.append("Het: ").append(String.join(presentJoiner, heterozygous));
@@ -831,10 +823,6 @@ public class SampleComparisonPanel {
     RadioButton matchAny = new RadioButton("Any (OR)");
     matchAny.getStyleClass().add("filter-radio");
 
-    Button calculateLoh = new Button("Calculate LOH");
-    calculateLoh.setMinWidth(110);
-    calculateLoh.getStyleClass().add("secondary-button");
-    calculateLoh.setDisable(true);
     Button apply = new Button("Apply");
     apply.setMinWidth(64);
     apply.getStyleClass().add("primary-button");
@@ -852,13 +840,7 @@ public class SampleComparisonPanel {
     presentTitle.getStyleClass().add("section-header");
     HBox presentRow = new HBox(16, matchAll, matchAny);
     presentRow.setAlignment(Pos.CENTER_LEFT);
-    if (signalEvents) {
-      calculateLoh.setVisible(false);
-      calculateLoh.setManaged(false);
-    }
-    HBox applyRow = signalEvents
-        ? new HBox(12, apply)
-        : new HBox(12, calculateLoh, apply);
+    HBox applyRow = new HBox(12, apply);
     applyRow.setAlignment(Pos.CENTER_RIGHT);
 
     // Patterns chrome (title + ?) is owned by PatternDiscoveryControls when mounted.
@@ -902,7 +884,6 @@ public class SampleComparisonPanel {
         refresh,
         matchAll,
         matchAny,
-        calculateLoh,
         differentialHost);
     apply.setOnAction(e -> {
       // Wired by controller after install if needed; default no-op here.
@@ -918,41 +899,6 @@ public class SampleComparisonPanel {
     // Right-pane primary Apply (not the window Apply secondary button).
     findButtonByStyleClass(root, "primary-button")
         .ifPresent(btn -> btn.setOnAction(e -> onApply.run()));
-  }
-
-  /** Optional: attach Calculate LOH button action after {@link #buildUi()}. */
-  public static void wireCalculateLohButton(javafx.scene.Node root, Runnable onCalculate) {
-    if (root == null || onCalculate == null) {
-      return;
-    }
-    findButtonByText(root, "Calculate LOH")
-        .ifPresent(btn -> btn.setOnAction(e -> onCalculate.run()));
-  }
-
-  /** Hide inheritance LOH control on Signal Sample Comparison (Allele-CN LOH lives in Filters). */
-  public static void hideCalculateLohButton(javafx.scene.Node root) {
-    if (root == null) {
-      return;
-    }
-    findButtonByText(root, "Calculate LOH").ifPresent(btn -> {
-      btn.setVisible(false);
-      btn.setManaged(false);
-    });
-  }
-
-  private static java.util.Optional<Button> findButtonByText(javafx.scene.Node node, String text) {
-    if (node instanceof Button button && text.equals(button.getText())) {
-      return java.util.Optional.of(button);
-    }
-    if (node instanceof javafx.scene.Parent parent) {
-      for (javafx.scene.Node child : parent.getChildrenUnmodifiable()) {
-        java.util.Optional<Button> found = findButtonByText(child, text);
-        if (found.isPresent()) {
-          return found;
-        }
-      }
-    }
-    return java.util.Optional.empty();
   }
 
   private static java.util.Optional<Button> findButtonByStyleClass(

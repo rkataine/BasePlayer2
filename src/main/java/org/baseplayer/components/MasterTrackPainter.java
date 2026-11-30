@@ -14,8 +14,8 @@ import java.util.Set;
 
 import org.baseplayer.analysis.AnalysisSession;
 import org.baseplayer.analysis.ComparisonContext;
-import org.baseplayer.analysis.allelecn.AlleleCnSegment;
-import org.baseplayer.analysis.allelecn.LohFromAlleleCn;
+import org.baseplayer.analysis.allelecn.AlleleCnEvent;
+import org.baseplayer.draw.AggregateColorLegends;
 import org.baseplayer.draw.CanvasColorLegend;
 import org.baseplayer.draw.DrawStack;
 import org.baseplayer.draw.GenomicCanvas;
@@ -59,13 +59,14 @@ public class MasterTrackPainter {
       new org.baseplayer.util.CoalescingJob();
   private volatile DrawStack pendingPyramidStack;
 
-  private final CanvasColorLegend colorLegend = new CanvasColorLegend();
-  /** Site-context + mod-type toggles for methylation aggregates / marks. */
-  private final CanvasColorLegend methylColorLegend = new CanvasColorLegend();
-  /** Allele-CN / mapped-VALUE aggregate series (same class as VCF type legends). */
-  private final CanvasColorLegend mappedTableColorLegend = new CanvasColorLegend();
+  /** Unified interactive legends for all aggregate filetypes (no overlapping draws). */
+  private final AggregateColorLegends aggregateLegends = new AggregateColorLegends();
+  private final List<AggregateColorLegends.Section> pendingLegendSections = new ArrayList<>();
   private static final Object LEGEND_GAIN = new Object() {
     @Override public String toString() { return "GAIN"; }
+  };
+  private static final Object LEGEND_LOSS = new Object() {
+    @Override public String toString() { return "LOSS"; }
   };
   private static final Object LEGEND_LOH = new Object() {
     @Override public String toString() { return "LOH"; }
@@ -146,14 +147,14 @@ public class MasterTrackPainter {
     return variantList;
   }
 
-  /** Kept for callers after sample removal; legends read session + LOH types. */
+  /** Kept for callers after sample removal; legends read session types. */
   public void refreshPresentTypesFromList() {
     // no-op: legendTypeUniverse uses VcfManager.getSessionAvailableTypes()
   }
 
   /**
-   * Types for legends: open-VCF observed types, plus both LOH AA/BB when LOH mode
-   * (or regions) is active — see {@link VcfManager#getSessionAvailableTypes()}.
+   * Types for legends: open-VCF observed types — see
+   * {@link VcfManager#getSessionAvailableTypes()}.
    */
   private Set<VcfVariantType> legendTypeUniverse() {
     return VcfManager.getInstance().getSessionAvailableTypes();
@@ -185,35 +186,38 @@ public class MasterTrackPainter {
       }
       return true;
     }
-    if (handleMappedTableLegendClick(x, y)) {
-      return true;
-    }
-    if (handleMethylLegendClick(x, y)) {
-      return true;
-    }
-    Object hitId = colorLegend.hitTest(x, y);
+    Object hitId = aggregateLegends.hitTest(x, y);
     if (hitId == null) {
       return false;
     }
-    if (CanvasColorLegend.isSelectAll(hitId)) {
-      handleSelectAllLegendClick();
+    AggregateColorLegends.Kind selectKind = AggregateColorLegends.selectAllKind(hitId);
+    if (selectKind != null) {
+      return handleSelectAllForKind(selectKind);
+    }
+    if (hitId instanceof VcfVariantType displayType) {
+      return handleVcfTypeLegendClick(displayType);
+    }
+    if (hitId instanceof MethylSiteContext context) {
+      MethylationCanvasFilter.get().toggleContext(context);
       return true;
     }
-    if (!(hitId instanceof VcfVariantType displayType)) {
-      return false;
+    if (hitId instanceof Character modCode) {
+      MethylationCanvasFilter.get().toggleModType(modCode);
+      return true;
     }
+    return handleMappedTableLegendId(hitId);
+  }
 
+  private boolean handleVcfTypeLegendClick(VcfVariantType displayType) {
     Set<VcfVariantType> present = legendTypeUniverse();
     Set<VcfVariantType> linked = VariantTypeVisuals.linkedTypes(displayType, present);
     VcfManager vcfManager = VcfManager.getInstance();
 
-    // Synthetic LOH regions are not VCF-loaded — never prompt a reload for them.
-    boolean lohOnly = linked.stream().allMatch(VariantTypeVisuals::isLohRegion);
     boolean anyNotMaterialized = linked.stream().anyMatch(t -> !vcfManager.isTypeMaterializedInCache(t));
     boolean enabling = linked.stream().anyMatch(t ->
         !vcfManager.isCanvasTypeVisible(t) || !vcfManager.isTypeMaterializedInCache(t));
 
-    if (enabling && anyNotMaterialized && !lohOnly) {
+    if (enabling && anyNotMaterialized) {
       promptReloadForTypes(linked);
       return true;
     }
@@ -222,32 +226,38 @@ public class MasterTrackPainter {
     return true;
   }
 
-  private boolean handleMethylLegendClick(double x, double y) {
-    Object hitId = methylColorLegend.hitTest(x, y);
-    if (hitId == null) {
-      return false;
-    }
-    MethylationCanvasFilter filter = MethylationCanvasFilter.get();
-    if (CanvasColorLegend.isSelectAll(hitId)) {
-      boolean showContexts = methylRowsPresent();
-      Set<Character> mods = filter.collectPresentModTypes();
-      boolean allOn = (!showContexts || filter.allContextsVisible())
-          && filter.allModTypesVisible(mods);
-      if (showContexts) {
-        filter.setAllContextsVisible(!allOn);
+  private boolean handleSelectAllForKind(AggregateColorLegends.Kind kind) {
+    return switch (kind) {
+      case VCF -> {
+        handleSelectAllLegendClick();
+        yield true;
       }
-      filter.setAllModTypesVisible(mods, !allOn);
-      return true;
+      case METHYL -> {
+        handleMethylSelectAll();
+        yield true;
+      }
+      case ALLELE_CN, VALUE -> handleMappedSelectAll();
+    };
+  }
+
+  private void handleMethylSelectAll() {
+    MethylationCanvasFilter filter = MethylationCanvasFilter.get();
+    boolean showContexts = methylRowsPresent();
+    Set<Character> mods = filter.collectPresentModTypes();
+    CoverageDrawer.SampleRow[] rows = coverageDrawer.getRows();
+    if (rows != null) {
+      for (CoverageDrawer.SampleRow row : rows) {
+        if (row != null && row.modTypeCounts != null) {
+          mods.addAll(row.modTypeCounts.keySet());
+        }
+      }
     }
-    if (hitId instanceof MethylSiteContext context) {
-      filter.toggleContext(context);
-      return true;
+    boolean allOn = (!showContexts || filter.allContextsVisible())
+        && filter.allModTypesVisible(mods);
+    if (showContexts) {
+      filter.setAllContextsVisible(!allOn);
     }
-    if (hitId instanceof Character modCode) {
-      filter.toggleModType(modCode);
-      return true;
-    }
-    return false;
+    filter.setAllModTypesVisible(mods, !allOn);
   }
 
   /**
@@ -302,48 +312,43 @@ public class MasterTrackPainter {
 
   /** Cursor hint when hovering a clickable density legend or group stack label. */
   public boolean isOverLegend(double x, double y) {
-    return hitGroupLabel(x, y) != null
-        || colorLegend.isOver(x, y)
-        || methylColorLegend.isOver(x, y)
-        || mappedTableColorLegend.isOver(x, y);
+    return hitGroupLabel(x, y) != null || aggregateLegends.isOver(x, y);
   }
 
   /** Group swatches on allele-CN / VALUE aggregate legends. */
-  private boolean handleMappedTableLegendClick(double x, double y) {
-    Object hitId = mappedTableColorLegend.hitTest(x, y);
-    if (hitId == null) {
-      return false;
-    }
+  private boolean handleMappedSelectAll() {
     AnalysisSession session = AnalysisSession.get();
-    if (CanvasColorLegend.isSelectAll(hitId)) {
-      List<Integer> groupIds = ComparisonContext.analysisGroupIds(sampleRegistry);
-      if (groupIds.isEmpty()) {
-        return true;
-      }
-      boolean allVisible = true;
-      for (int groupId : groupIds) {
-        if (!session.isAggregateGroupVisible(groupId)) {
-          allVisible = false;
-          break;
-        }
-      }
-      session.setAggregateGroupsVisible(groupIds, !allVisible);
-      GenomicCanvas.update.set(!GenomicCanvas.update.get());
-      if (redrawCallback != null) {
-        redrawCallback.run();
-      }
+    List<Integer> groupIds = ComparisonContext.analysisGroupIds(sampleRegistry);
+    if (groupIds.isEmpty()) {
       return true;
     }
+    boolean allVisible = true;
+    for (int groupId : groupIds) {
+      if (!session.isAggregateGroupVisible(groupId)) {
+        allVisible = false;
+        break;
+      }
+    }
+    session.setAggregateGroupsVisible(groupIds, !allVisible);
+    GenomicCanvas.update.set(!GenomicCanvas.update.get());
+    if (redrawCallback != null) {
+      redrawCallback.run();
+    }
+    return true;
+  }
+
+  private boolean handleMappedTableLegendId(Object hitId) {
     if (hitId instanceof Integer groupId) {
-      session.toggleAggregateGroupVisible(groupId);
+      AnalysisSession.get().toggleAggregateGroupVisible(groupId);
       GenomicCanvas.update.set(!GenomicCanvas.update.get());
       if (redrawCallback != null) {
         redrawCallback.run();
       }
       return true;
     }
-    // Gain / LOH / Mean chrome items are informational only.
-    return hitId == LEGEND_GAIN || hitId == LEGEND_LOH || hitId == LEGEND_MEAN;
+    // Gain / Loss / LOH / Mean chrome items are informational only.
+    return hitId == LEGEND_GAIN || hitId == LEGEND_LOSS || hitId == LEGEND_LOH
+        || hitId == LEGEND_MEAN;
   }
 
   private GroupLabelHit hitGroupLabel(double x, double y) {
@@ -429,10 +434,20 @@ public class MasterTrackPainter {
       DrawStack drawStack,
       double canvasWidth,
       double masterTrackHeight) {
+    pendingLegendSections.clear();
+    aggregateLegends.clear();
     drawVariantDensityOverview(gc, drawStack, canvasWidth, masterTrackHeight);
     renderMasterMethylation(gc, canvasWidth, masterTrackHeight);
-    drawMethylFilterLegend(gc, canvasWidth, masterTrackHeight);
+    queueMethylLegendSection();
     renderMasterMappedTable(gc, drawStack, canvasWidth, masterTrackHeight);
+    // One stacked layout for every filetype that contributed this paint.
+    aggregateLegends.draw(
+        gc,
+        pendingLegendSections,
+        39,
+        4,
+        canvasWidth - 4,
+        Math.max(8, masterTrackHeight - 2));
     // Significance ticks (renderAnalysisGroupDiff) disabled for now — confusing next to
     // group density stacks; method kept for a later opt-in.
 
@@ -442,6 +457,12 @@ public class MasterTrackPainter {
       gc.setLineWidth(1.0);
       double y = Math.floor(masterTrackHeight) - 0.5;
       gc.strokeLine(0, y, canvasWidth, y);
+    }
+  }
+
+  private void queueLegendSection(AggregateColorLegends.Section section) {
+    if (section != null && !section.isEmpty()) {
+      pendingLegendSections.add(section);
     }
   }
 
@@ -653,15 +674,18 @@ public class MasterTrackPainter {
     return index;
   }
 
-  private static final Color TABLE_GAIN_COLOR = Color.rgb(45, 95, 210, 0.88);
-  private static final Color TABLE_LOH_COLOR = Color.rgb(210, 55, 55, 0.88);
-  private static final LohFromAlleleCn TABLE_LOH_POLICY = LohFromAlleleCn.binary();
-  /** Total CN above this counts as gain in the allele-CN recurrence aggregate. */
-  private static final double TABLE_GAIN_CN_THRESHOLD = 2.5;
+  private static final Color GAIN_COLOR = alleleCnColor(AlleleCnEvent.GAIN);
+  private static final Color LOSS_COLOR = alleleCnColor(AlleleCnEvent.LOSS);
+  private static final Color LOH_COLOR = alleleCnColor(AlleleCnEvent.LOH);
+
+  private static Color alleleCnColor(AlleleCnEvent event) {
+    int[] rgb = event.rgb();
+    return Color.rgb(rgb[0], rgb[1], rgb[2], 0.88);
+  }
 
   /**
    * Aggregate mapped tables on the master band.
-   * Allele-CN: CNV-style recurrence — gain counts up, LOH counts down
+   * Allele-CN: CNV-style recurrence — gain counts up, loss + LOH count down
    * (peaks = shared / minimal regions). VALUE tables: single cohort/group mean.
    */
   private void renderMasterMappedTable(
@@ -709,7 +733,7 @@ public class MasterTrackPainter {
           AlleleCnMask mask = rasterizeAlleleCnMasks(
               table, chrom, vStart, vEnd, width, viewStart, viewEnd);
           if (mask != null) {
-            alleleMasks.add(new AlleleCnMask(sample, mask.loh(), mask.gain()));
+            alleleMasks.add(new AlleleCnMask(sample, mask.gain(), mask.loss(), mask.loh()));
           }
         } else if (table.hasValueColumn() && !table.isIntervalBars()) {
           // Gene/region matrices are sparse bars — skip continuous master raster
@@ -729,17 +753,15 @@ public class MasterTrackPainter {
     } else if (!valueSeries.isEmpty()) {
       renderMappedValueMean(
           gc, canvasWidth, masterTrackHeight, valueSeries, sampleToTrack);
-    } else {
-      mappedTableColorLegend.clear();
     }
   }
 
   private record TableSeries(Sample sample, double[] series, int colorIndex) {}
 
-  private record AlleleCnMask(Sample sample, boolean[] loh, boolean[] gain) {}
+  private record AlleleCnMask(Sample sample, boolean[] gain, boolean[] loss, boolean[] loh) {}
 
   /**
-   * CNV-style summary: per-pixel sample counts for gain (up) and LOH (down).
+   * CNV-style summary: per-pixel sample counts for gain (up) and loss / LOH (down).
    * Shared peaks highlight minimal recurrent regions.
    */
   private void renderAlleleCnRecurrence(
@@ -766,24 +788,28 @@ public class MasterTrackPainter {
 
     int maxCount = 1;
     if (byGroup) {
-      // Per-group count arrays, then stack within gain/LOH halves.
-      List<int[]> groupLoh = new ArrayList<>(groupIds.size());
+      // Per-group count arrays, then stack within gain (up) / loss+LOH (down) halves.
       List<int[]> groupGain = new ArrayList<>(groupIds.size());
+      List<int[]> groupLoss = new ArrayList<>(groupIds.size());
+      List<int[]> groupLoh = new ArrayList<>(groupIds.size());
       for (int groupId : groupIds) {
-        int[] loh = new int[width];
         int[] gain = new int[width];
+        int[] loss = new int[width];
+        int[] loh = new int[width];
         for (AlleleCnMask mask : masks) {
           SampleTrack track = sampleToTrack.get(mask.sample());
           if (!trackInAnalysisGroup(track, groupId)) {
             continue;
           }
-          addMaskCounts(loh, mask.loh());
           addMaskCounts(gain, mask.gain());
+          addMaskCounts(loss, mask.loss());
+          addMaskCounts(loh, mask.loh());
         }
-        groupLoh.add(loh);
         groupGain.add(gain);
-        maxCount = Math.max(maxCount, maxArray(loh));
+        groupLoss.add(loss);
+        groupLoh.add(loh);
         maxCount = Math.max(maxCount, maxArray(gain));
+        maxCount = Math.max(maxCount, maxSum(loss, loh));
       }
       maxCount = Math.max(1, maxCount);
 
@@ -797,16 +823,16 @@ public class MasterTrackPainter {
         for (int g = 0; g < groupIds.size(); g++) {
           Color base = ComparisonContext.groupColor(sampleRegistry, groupIds.get(g));
           int gainC = groupGain.get(g)[px];
-          int lohC = groupLoh.get(g)[px];
+          int downC = groupLoss.get(g)[px] + groupLoh.get(g)[px];
           if (gainC > 0) {
             double h = (gainC / (double) maxCount) * halfH;
             gc.setFill(Color.color(base.getRed(), base.getGreen(), base.getBlue(), 0.9));
             gc.fillRect(px, yUp - h, 1, Math.max(1, h));
             yUp -= h;
           }
-          if (lohC > 0) {
-            double h = (lohC / (double) maxCount) * halfH;
-            // Slightly darker for LOH half so group stacks stay distinguishable.
+          if (downC > 0) {
+            double h = (downC / (double) maxCount) * halfH;
+            // Slightly darker for the down half so group stacks stay distinguishable.
             gc.setFill(Color.color(
                 base.getRed() * 0.85, base.getGreen() * 0.55, base.getBlue() * 0.55, 0.9));
             gc.fillRect(px, yDown, 1, Math.max(1, h));
@@ -815,13 +841,15 @@ public class MasterTrackPainter {
         }
       }
     } else {
-      int[] lohCount = new int[width];
       int[] gainCount = new int[width];
+      int[] lossCount = new int[width];
+      int[] lohCount = new int[width];
       for (AlleleCnMask mask : masks) {
-        addMaskCounts(lohCount, mask.loh());
         addMaskCounts(gainCount, mask.gain());
+        addMaskCounts(lossCount, mask.loss());
+        addMaskCounts(lohCount, mask.loh());
       }
-      maxCount = Math.max(1, Math.max(maxArray(lohCount), maxArray(gainCount)));
+      maxCount = Math.max(1, Math.max(maxArray(gainCount), maxSum(lossCount, lohCount)));
 
       if (drawScale) {
         drawRecurrenceScale(gc, canvasWidth, margin, midY, halfH, maxCount);
@@ -829,16 +857,24 @@ public class MasterTrackPainter {
 
       for (int px = 0; px < width; px++) {
         int gainC = gainCount[px];
-        int lohC = lohCount[px];
         if (gainC > 0) {
           double h = (gainC / (double) maxCount) * halfH;
-          gc.setFill(TABLE_GAIN_COLOR);
+          gc.setFill(GAIN_COLOR);
           gc.fillRect(px, midY - h, 1, Math.max(1, h));
         }
+        double yDown = midY;
+        int lossC = lossCount[px];
+        if (lossC > 0) {
+          double h = (lossC / (double) maxCount) * halfH;
+          gc.setFill(LOSS_COLOR);
+          gc.fillRect(px, yDown, 1, Math.max(1, h));
+          yDown += h;
+        }
+        int lohC = lohCount[px];
         if (lohC > 0) {
           double h = (lohC / (double) maxCount) * halfH;
-          gc.setFill(TABLE_LOH_COLOR);
-          gc.fillRect(px, midY, 1, Math.max(1, h));
+          gc.setFill(LOH_COLOR);
+          gc.fillRect(px, yDown, 1, Math.max(1, h));
         }
       }
     }
@@ -851,8 +887,7 @@ public class MasterTrackPainter {
     gc.strokeLine(0, midY, canvasWidth, midY);
     gc.setLineDashes();
 
-    drawAlleleCnRecurrenceLegend(
-        gc, canvasWidth, masterTrackHeight, groupIds, byGroup);
+    queueAlleleCnRecurrenceLegend(groupIds, byGroup);
   }
 
   private void renderMappedValueMean(
@@ -926,11 +961,11 @@ public class MasterTrackPainter {
       }
     }
 
-    drawMappedValueAggregateLegend(
-        gc, canvasWidth, masterTrackHeight, valueSeries.size(), groupSeries.keySet(), showGroupMeans);
+    queueMappedValueAggregateLegend(
+        valueSeries.size(), groupSeries.keySet(), showGroupMeans);
   }
 
-  /** Per-pixel LOH / gain masks for one allele-CN table (last segment wins). */
+  /** Per-pixel gain / loss / LOH masks for one allele-CN table (last segment wins). */
   private static AlleleCnMask rasterizeAlleleCnMasks(
       MappedTableData table,
       String chrom,
@@ -944,27 +979,24 @@ public class MasterTrackPainter {
       return null;
     }
     double viewLen = Math.max(1e-9, viewEndD - viewStartD);
-    boolean[] loh = new boolean[width];
     boolean[] gain = new boolean[width];
+    boolean[] loss = new boolean[width];
+    boolean[] loh = new boolean[width];
     boolean any = false;
     for (MappedTableRow row : rows) {
       if (!row.hasAlleleCn()) {
         continue;
       }
-      AlleleCnSegment seg = new AlleleCnSegment(
+      AlleleCnEvent event = AnalysisSession.get().alleleCnEventForPaint(
           row.chromosome(),
           row.start1Based(),
           row.end1Based(),
-          row.sampleId(),
           row.minorCn(),
-          row.majorCn(),
-          row.totalCn(),
-          row.score());
-      boolean isLoh = TABLE_LOH_POLICY.isLoh(seg);
-      double total = row.totalCn() != null && Double.isFinite(row.totalCn())
-          ? row.totalCn()
-          : row.minorCn() + row.majorCn();
-      boolean isGain = total > TABLE_GAIN_CN_THRESHOLD;
+          row.majorCn());
+      // null = gated out; NONE = diploid — neither contributes to recurrence.
+      if (event == null || event == AlleleCnEvent.NONE) {
+        continue;
+      }
 
       double x1d = ((Math.max(row.start1Based(), viewStartD) - viewStartD) / viewLen) * width;
       double x2d = ((Math.min(row.end1Based(), viewEndD) - viewStartD) / viewLen) * width;
@@ -979,12 +1011,13 @@ public class MasterTrackPainter {
         x2 = x1;
       }
       for (int px = x1; px <= x2; px++) {
-        loh[px] = isLoh;
-        gain[px] = isGain;
+        gain[px] = event == AlleleCnEvent.GAIN;
+        loss[px] = event == AlleleCnEvent.LOSS;
+        loh[px] = event == AlleleCnEvent.LOH;
         any = true;
       }
     }
-    return any ? new AlleleCnMask(null, loh, gain) : null;
+    return any ? new AlleleCnMask(null, gain, loss, loh) : null;
   }
 
   private static double[] rasterizeMappedTableValueSeries(
@@ -1038,6 +1071,14 @@ public class MasterTrackPainter {
         counts[i]++;
       }
     }
+  }
+
+  private static int maxSum(int[] a, int[] b) {
+    int max = 0;
+    for (int i = 0; i < a.length; i++) {
+      max = Math.max(max, a[i] + b[i]);
+    }
+    return max;
   }
 
   private static int maxArray(int[] a) {
@@ -1170,7 +1211,7 @@ public class MasterTrackPainter {
     gc.setFont(AppFonts.getFont("Segoe UI", 9));
     gc.setFill(axis);
     gc.fillText("Gain", 3, margin + 9);
-    gc.fillText("LOH", 3, margin + halfH * 2 - 2);
+    gc.fillText("Loss/LOH", 3, margin + halfH * 2 - 2);
     // Half-count guides
     if (maxCount >= 2) {
       double halfFrac = 0.5;
@@ -1184,17 +1225,14 @@ public class MasterTrackPainter {
     }
   }
 
-  private void drawAlleleCnRecurrenceLegend(
-      GraphicsContext gc,
-      double canvasWidth,
-      double masterTrackHeight,
-      List<Integer> groupIds,
-      boolean byGroup) {
+  private void queueAlleleCnRecurrenceLegend(List<Integer> groupIds, boolean byGroup) {
     List<CanvasColorLegend.Item> items = new ArrayList<>();
     items.add(new CanvasColorLegend.Item(
-        LEGEND_GAIN, "Gain", TABLE_GAIN_COLOR, true));
+        LEGEND_GAIN, "Gain", GAIN_COLOR, true));
     items.add(new CanvasColorLegend.Item(
-        LEGEND_LOH, "LOH", TABLE_LOH_COLOR, true));
+        LEGEND_LOSS, "Loss", LOSS_COLOR, true));
+    items.add(new CanvasColorLegend.Item(
+        LEGEND_LOH, "LOH", LOH_COLOR, true));
     if (byGroup && groupIds != null) {
       AnalysisSession session = AnalysisSession.get();
       for (int groupId : groupIds) {
@@ -1205,8 +1243,8 @@ public class MasterTrackPainter {
             session.isAggregateGroupVisible(groupId)));
       }
     }
-    mappedTableColorLegend.draw(
-        gc, items, 39, 4, canvasWidth - 4, Math.max(8, masterTrackHeight - 4), "All");
+    queueLegendSection(AggregateColorLegends.section(
+        AggregateColorLegends.Kind.ALLELE_CN, "All", items));
   }
 
   private void drawMappedValueAggregateScale(
@@ -1236,10 +1274,7 @@ public class MasterTrackPainter {
     gc.fillText(formatAggregateTick(dispMin), 3, margin + plotH - 1);
   }
 
-  private void drawMappedValueAggregateLegend(
-      GraphicsContext gc,
-      double canvasWidth,
-      double masterTrackHeight,
+  private void queueMappedValueAggregateLegend(
       int sampleCount,
       Set<Integer> groupIds,
       boolean showGroupMeans) {
@@ -1260,8 +1295,8 @@ public class MasterTrackPainter {
           Color.rgb(55, 120, 200),
           true));
     }
-    mappedTableColorLegend.draw(
-        gc, items, 39, 4, canvasWidth - 4, Math.max(8, masterTrackHeight - 4), "All");
+    queueLegendSection(AggregateColorLegends.section(
+        AggregateColorLegends.Kind.VALUE, "All", items));
   }
 
   private static String formatAggregateTick(double v) {
@@ -1399,21 +1434,11 @@ public class MasterTrackPainter {
     }
   }
 
-  /**
-   * Clickable methylation filter legend (CpG/CHG/CHH + MM mod types), same
-   * interaction model as variant-type density swatches.
-   */
-  private void drawMethylFilterLegend(
-      GraphicsContext gc, double canvasWidth, double masterTrackHeight) {
-    methylColorLegend.clear();
+  /** Queue methylation swatches only when methyl series are in the aggregate. */
+  private void queueMethylLegendSection() {
     List<CanvasColorLegend.Item> items = buildMethylLegendItems();
-    if (items.isEmpty() || masterTrackHeight < 16 || canvasWidth < 80) {
-      return;
-    }
-    // Bottom of the aggregate band so it stays clear of variant density chrome.
-    double legendTop = Math.max(2, masterTrackHeight - 20);
-    methylColorLegend.draw(
-        gc, items, 8, legendTop, canvasWidth - 8, masterTrackHeight - 2, "All methyl");
+    queueLegendSection(AggregateColorLegends.section(
+        AggregateColorLegends.Kind.METHYL, "All methyl", items));
   }
 
   private List<CanvasColorLegend.Item> buildMethylLegendItems() {
@@ -1531,8 +1556,6 @@ public class MasterTrackPainter {
       case INS -> VcfVariantType.SV_INSERTION;
       case TRA -> VcfVariantType.SV_TRANSLOCATION;
       case BND -> VcfVariantType.SV_BREAKEND;
-      case LOH_AA -> VcfVariantType.LOH_AA;
-      case LOH_BB -> VcfVariantType.LOH_BB;
     };
   }
 
@@ -1736,10 +1759,6 @@ public class MasterTrackPainter {
         vcfManager.isCanvasTypeDrawn(VcfVariantType.SV_TRANSLOCATION);
     visible[VariantDensityPyramid.Channel.BND.ordinal()] =
         vcfManager.isCanvasTypeDrawn(VcfVariantType.SV_BREAKEND);
-    visible[VariantDensityPyramid.Channel.LOH_AA.ordinal()] =
-        vcfManager.isCanvasTypeDrawn(VcfVariantType.LOH_AA);
-    visible[VariantDensityPyramid.Channel.LOH_BB.ordinal()] =
-        vcfManager.isCanvasTypeDrawn(VcfVariantType.LOH_BB);
     return visible;
   }
 
@@ -1801,7 +1820,9 @@ public class MasterTrackPainter {
     if (masterTrackHeight < 14) {
       return;
     }
-    if (!org.baseplayer.io.VcfManager.getInstance().hasLoadedVcf()) {
+    VcfManager vcfManager = VcfManager.getInstance();
+    // Unchecked / no visible VCF samples → no density chrome or type legends.
+    if (!vcfManager.hasVisibleVcfSample()) {
       return;
     }
 
@@ -1810,8 +1831,7 @@ public class MasterTrackPainter {
       pyramid = null;
       clusterHits = List.of();
       groupLabelHits = List.of();
-      // Keep session type legends clickable even before any variants are cached.
-      colorLegend.clear();
+      // Scale + type legends stay usable before any variants are cached.
       drawDensityChrome(gc, canvasWidth, 2, Math.max(8, masterTrackHeight - 4), 1);
       return;
     }
@@ -1831,15 +1851,13 @@ public class MasterTrackPainter {
       ensurePyramidAsync(drawStack, false);
     }
 
-    colorLegend.clear();
     clusterHits = List.of();
     groupLabelHits = List.of();
 
     double areaH = masterTrackHeight - 4;
     VariantDensityPyramid pyr = this.pyramid;
     boolean hasCachedSpans = pyr != null && !pyr.svSpans().isEmpty();
-    boolean hasLiveLohSpans = hasVisibleLohRegions(variants);
-    double svH = (hasCachedSpans || hasLiveLohSpans) ? Math.min(10, areaH * 0.22) : 0;
+    double svH = hasCachedSpans ? Math.min(10, areaH * 0.22) : 0;
     double densH = areaH - svH;
     boolean groupStacks = groupAggregateModeActive()
         && pyr != null
@@ -1868,7 +1886,6 @@ public class MasterTrackPainter {
     }
     if (svH >= 4) {
       drawSvSpanBars(gc, drawStack, canvasWidth, 2 + densH, svH, pyr);
-      drawLohRegionBars(gc, drawStack, canvasWidth, 2 + densH, svH, variants);
     }
 
     // Tags above bars so labels stay readable; hit targets cover highlight + tag.
@@ -2056,22 +2073,6 @@ public class MasterTrackPainter {
     t.start();
   }
 
-  private static boolean hasVisibleLohRegions(VariantList variants) {
-    if (variants == null) {
-      return false;
-    }
-    VcfManager vcf = VcfManager.getInstance();
-    Set<VcfVariantType> legendTypes = vcf.getSessionAvailableTypes();
-    for (VariantNode node : variants.getLohRegions()) {
-      if (node != null
-          && VariantTypeVisuals.isLohRegion(node.type)
-          && vcf.isCanvasTypeDrawn(node.type, legendTypes)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   /**
    * Zoomed-in density: one bar per allele at exact genomic width (matches sample-track
    * variant rectangles). Avoids stretched 600-bin sampling which looks glitchy/laggy.
@@ -2153,8 +2154,7 @@ public class MasterTrackPainter {
                 || node.type == VcfVariantType.SV_INSERTION
                 || node.type == VcfVariantType.SV_DUPLICATION
                 || node.type == VcfVariantType.SV_INVERSION
-                || VariantTypeVisuals.isCnv(node.type)
-                || VariantTypeVisuals.isLohRegion(node.type))) {
+                || VariantTypeVisuals.isCnv(node.type))) {
           g1 = node.svEnd;
         }
         if (g1 <= viewStart || g0 > viewEnd) {
@@ -2188,16 +2188,6 @@ public class MasterTrackPainter {
             continue;
           }
           collect.accept(node);
-        }
-
-        for (VariantNode region : variants.getLohRegions()) {
-          if (region == null || !VariantTypeVisuals.isLohRegion(region.type)) {
-            continue;
-          }
-          if (region.svEnd < viewStart || region.position > viewEnd) {
-            continue;
-          }
-          collect.accept(region);
         }
 
         VariantDrawSeek seek = new VariantDrawSeek();
@@ -2304,8 +2294,6 @@ public class MasterTrackPainter {
     boolean showIns = vcfManager.isCanvasTypeDrawn(VcfVariantType.SV_INSERTION);
     boolean showTra = vcfManager.isCanvasTypeDrawn(VcfVariantType.SV_TRANSLOCATION);
     boolean showBnd = vcfManager.isCanvasTypeDrawn(VcfVariantType.SV_BREAKEND);
-    boolean showLohAa = vcfManager.isCanvasTypeDrawn(VcfVariantType.LOH_AA);
-    boolean showLohBb = vcfManager.isCanvasTypeDrawn(VcfVariantType.LOH_BB);
 
     boolean[] visible = new boolean[VariantDensityPyramid.Channel.values().length];
     visible[VariantDensityPyramid.Channel.SNV.ordinal()] = showSnv;
@@ -2318,8 +2306,6 @@ public class MasterTrackPainter {
     visible[VariantDensityPyramid.Channel.INS.ordinal()] = showIns;
     visible[VariantDensityPyramid.Channel.TRA.ordinal()] = showTra;
     visible[VariantDensityPyramid.Channel.BND.ordinal()] = showBnd;
-    visible[VariantDensityPyramid.Channel.LOH_AA.ordinal()] = showLohAa;
-    visible[VariantDensityPyramid.Channel.LOH_BB.ordinal()] = showLohBb;
 
     double viewStart = drawStack.getViewStart();
     double viewEnd = drawStack.getViewEnd();
@@ -2337,8 +2323,6 @@ public class MasterTrackPainter {
     int[] ins = level.channel(VariantDensityPyramid.Channel.INS);
     int[] tra = level.channel(VariantDensityPyramid.Channel.TRA);
     int[] bnd = level.channel(VariantDensityPyramid.Channel.BND);
-    int[] lohAa = level.channel(VariantDensityPyramid.Channel.LOH_AA);
-    int[] lohBb = level.channel(VariantDensityPyramid.Channel.LOH_BB);
 
     for (int px = 0; px < (int) canvasWidth; px++) {
       double g0 = viewStart + px * viewLen / canvasWidth;
@@ -2353,7 +2337,6 @@ public class MasterTrackPainter {
 
       int snvVal = 0, indelVal = 0, delVal = 0, cnvLossVal = 0, invVal = 0;
       int dupVal = 0, cnvGainVal = 0, insVal = 0, traVal = 0, bndVal = 0;
-      int lohAaVal = 0, lohBbVal = 0;
       for (int b = b0; b <= b1; b++) {
         if (showSnv) snvVal = Math.max(snvVal, snv[b]);
         if (showIndel) indelVal = Math.max(indelVal, indel[b]);
@@ -2365,8 +2348,6 @@ public class MasterTrackPainter {
         if (showIns) insVal = Math.max(insVal, ins[b]);
         if (showTra) traVal = Math.max(traVal, tra[b]);
         if (showBnd) bndVal = Math.max(bndVal, bnd[b]);
-        if (showLohAa) lohAaVal = Math.max(lohAaVal, lohAa[b]);
-        if (showLohBb) lohBbVal = Math.max(lohBbVal, lohBb[b]);
       }
 
       record BarData(int value, VcfVariantType type) {}
@@ -2381,8 +2362,6 @@ public class MasterTrackPainter {
       if (insVal > 0) bars.add(new BarData(insVal, VcfVariantType.SV_INSERTION));
       if (traVal > 0) bars.add(new BarData(traVal, VcfVariantType.SV_TRANSLOCATION));
       if (bndVal > 0) bars.add(new BarData(bndVal, VcfVariantType.SV_BREAKEND));
-      if (lohAaVal > 0) bars.add(new BarData(lohAaVal, VcfVariantType.LOH_AA));
-      if (lohBbVal > 0) bars.add(new BarData(lohBbVal, VcfVariantType.LOH_BB));
 
       bars.sort((a, b) -> Integer.compare(b.value, a.value));
 
@@ -2449,7 +2428,7 @@ public class MasterTrackPainter {
     }
     gc.setGlobalAlpha(1.0);
 
-    // Color legends to the right of the scale (all-sample types; also filter group series).
+    // Queue type swatches for the unified aggregate legend stack (drawn once later).
     List<CanvasColorLegend.Item> items = new ArrayList<>(legendTypes.size());
     for (VcfVariantType type : legendTypes) {
       Set<VcfVariantType> linked = VariantTypeVisuals.linkedTypes(type, present);
@@ -2460,8 +2439,8 @@ public class MasterTrackPainter {
       items.add(new CanvasColorLegend.Item(
           type, VariantTypeVisuals.shortLabel(type), VariantTypeVisuals.color(type), enabled));
     }
-    colorLegend.draw(
-        gc, items, scaleX + scaleW + 8, top + 2, canvasWidth - 4, top + h);
+    queueLegendSection(AggregateColorLegends.section(
+        AggregateColorLegends.Kind.VCF, "All", items));
   }
 
   private void drawSvSpanBars(
@@ -2484,10 +2463,6 @@ public class MasterTrackPainter {
     VcfManager vcfManager = VcfManager.getInstance();
     Set<VcfVariantType> legendTypes = vcfManager.getSessionAvailableTypes();
     for (VariantDensityPyramid.SvSpan span : spans) {
-      // LOH spans are painted live via {@link #drawLohRegionBars}.
-      if (VariantTypeVisuals.isLohRegion(span.type())) {
-        continue;
-      }
       if (!vcfManager.isCanvasTypeDrawn(span.type(), legendTypes)) {
         continue;
       }
@@ -2507,77 +2482,6 @@ public class MasterTrackPainter {
         gc.setFill(Color.color(base.getRed(), base.getGreen(), base.getBlue(), alpha));
         gc.fillRect(x1, barY, x2 - x1, barH);
       }
-    }
-  }
-
-  /**
-   * Live LOH AA/BB region bars in the aggregate span strip (same row as SV spans).
-   * Reads {@link VariantList#getLohRegions()} so bars appear as soon as LOH mode
-   * builds regions and respond immediately to legend show/hide.
-   */
-  private void drawLohRegionBars(
-      GraphicsContext gc,
-      DrawStack drawStack,
-      double canvasWidth,
-      double top,
-      double h,
-      VariantList variants) {
-    if (variants == null || h < 2 || canvasWidth <= 0) {
-      return;
-    }
-    double viewStart = drawStack.getViewStart();
-    double viewLen = drawStack.getViewLength();
-    if (viewLen <= 0) {
-      return;
-    }
-
-    List<Integer> displayed = sampleRegistry.getDisplayedTrackIndices();
-    if (displayed.isEmpty()) {
-      return;
-    }
-    Map<SampleTrack, Integer> displayedTracks = new IdentityHashMap<>(displayed.size() * 2);
-    List<SampleTrack> allTracks = sampleRegistry.getSampleTracks();
-    for (int idx : displayed) {
-      if (idx >= 0 && idx < allTracks.size() && allTracks.get(idx) != null) {
-        displayedTracks.put(allTracks.get(idx), idx);
-      }
-    }
-
-    VcfManager vcf = VcfManager.getInstance();
-    VariantFilter filter = vcf.getCurrentFilter();
-    Set<VcfVariantType> legendTypes = vcf.getSessionAvailableTypes();
-    BitSet passing = new BitSet(Math.max(64, allTracks.size() + 1));
-    double barY = top + 1;
-    double barH = Math.max(2, h - 3);
-
-    for (VariantNode node : variants.getLohRegions()) {
-      if (node == null || !VariantTypeVisuals.isLohRegion(node.type)) {
-        continue;
-      }
-      if (!vcf.isCanvasTypeDrawn(node.type, legendTypes)) {
-        continue;
-      }
-      long end = node.svEnd >= node.position ? node.svEnd : node.position;
-      if (end < viewStart || node.position > viewStart + viewLen) {
-        continue;
-      }
-
-      passing.clear();
-      int sampleCount = variants.collectDisplayTrackIndices(
-          node, filter, displayedTracks, passing);
-      if (sampleCount <= 0) {
-        continue;
-      }
-
-      double x1 = Math.max(0, (node.position - viewStart) / viewLen * canvasWidth);
-      double x2 = Math.min(canvasWidth, (end - viewStart) / viewLen * canvasWidth);
-      if (x2 - x1 < 1.5) {
-        x2 = x1 + 1.5;
-      }
-      double alpha = Math.min(0.75, 0.28 + sampleCount * 0.14);
-      Color base = VariantTypeVisuals.color(node.type);
-      gc.setFill(Color.color(base.getRed(), base.getGreen(), base.getBlue(), alpha));
-      gc.fillRect(x1, barY, x2 - x1, barH);
     }
   }
 }

@@ -12,7 +12,7 @@ public enum AnalysisExportKind {
       "*.tsv"),
   SIGNAL_ANNOTATION(
       "Signals listing (TSV)",
-      "filtered Signals table rows (e.g. genes with LOH in ≥ N samples)",
+      "filtered Signals table rows (e.g. genes with a Gain/Loss/LOH event in ≥ N samples)",
       "signal_annotation.tsv",
       "TSV",
       "*.tsv"),
@@ -22,10 +22,11 @@ public enum AnalysisExportKind {
       "comparison_effects.tsv",
       "TSV",
       "*.tsv"),
+  /** Legacy kind kept for AnalysisExportService; Signal UI exports Excel directly. */
   COMPARISON_WIDE_EXCEL(
-      "Comparison wide Excel",
-      "full group-stat workbook (and annotation sheet when present)",
-      "comparison_stats.xlsx",
+      "Analysis Excel",
+      "current analysis workbook (annotation / comparison; one sheet per sample group)",
+      "analysis.xlsx",
       "Excel Workbook",
       "*.xlsx");
 

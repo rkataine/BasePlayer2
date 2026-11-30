@@ -1498,7 +1498,7 @@ public class SampleRegistry extends TrackViewportRegistry {
     }
 
     /**
-     * LOH convenience: when a track is tagged Parental, other members of its
+     * Allele-CN calling convenience: when a track is tagged Parental, other members of its
      * sample groups that are not Parental/Marker get Child.
      *
      * @return true if any tag was added

@@ -7,11 +7,15 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.function.Supplier;
 
 import org.baseplayer.MainApp;
+import org.baseplayer.analysis.AnalysisMode;
+import org.baseplayer.analysis.AnalysisSession;
+import org.baseplayer.analysis.export.GroupExcelSheets;
 import org.baseplayer.analysis.groupstat.GroupStatExcelExport;
+import org.baseplayer.analysis.groupstat.GroupStatResult;
+import org.baseplayer.components.AppDialog;
 import org.baseplayer.io.UserPreferences;
 import org.baseplayer.io.VariantTableExcelWriter;
 import org.baseplayer.samples.SampleGroup;
@@ -27,7 +31,6 @@ import org.baseplayer.variant.ui.components.VariantTable;
 
 import javafx.application.Platform;
 import javafx.collections.ObservableList;
-import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.Tooltip;
 import javafx.scene.paint.Color;
@@ -39,13 +42,16 @@ import org.kordamp.ikonli.fontawesome5.FontAwesomeSolid;
 import org.kordamp.ikonli.javafx.FontIcon;
 
 /**
- * Excel export orchestration for Analysis Manager (variant sheets + group tabs).
+ * One Excel workbook for the current Analysis results: displayed rows, or active group
+ * comparison when that tool tab is selected. Included {@link SampleGroup}s become sheets.
  */
 public final class ExportCoordinator {
 
     private Supplier<Stage> stageSupplier = () -> null;
     private Supplier<VariantTable> pointTable = () -> null;
     private Supplier<SvVariantTable> svTable = () -> null;
+    private Supplier<String> activeToolTabText = () -> null;
+    private Supplier<AnalysisMode> activeMutationMode = () -> AnalysisMode.MUTATIONS_POINT;
     private Button pointButton;
     private Button svButton;
 
@@ -56,6 +62,15 @@ public final class ExportCoordinator {
         this.stageSupplier = stageSupplier != null ? stageSupplier : () -> null;
         this.pointTable = pointTable != null ? pointTable : () -> null;
         this.svTable = svTable != null ? svTable : () -> null;
+    }
+
+    /** Optional: tool-tab title + mode so Group comparison exports its own result. */
+    public void bindActiveContext(
+            Supplier<String> activeToolTabText,
+            Supplier<AnalysisMode> activeMutationMode) {
+        this.activeToolTabText = activeToolTabText != null ? activeToolTabText : () -> null;
+        this.activeMutationMode =
+            activeMutationMode != null ? activeMutationMode : () -> AnalysisMode.MUTATIONS_POINT;
     }
 
     /** Style the toolbar buttons and bind them to this coordinator (hidden until data exists). */
@@ -75,26 +90,20 @@ public final class ExportCoordinator {
         icon.setIconColor(Color.web("#217346"));
         button.setText("");
         button.setGraphic(icon);
-        button.setTooltip(new Tooltip(
-            "Export to Excel (variant sheets + group comparison tabs when available)"));
+        button.setTooltip(new Tooltip("Export current analysis to Excel"));
         button.setOnAction(e -> exportVariantsToExcel(structural));
         setVisible(button, false);
     }
 
-    /**
-     * Show each Excel button when its table has rows or group-comparison sheets exist.
-     */
+    /** Show each Excel button when its table has rows. */
     public void refreshButtonVisibility(boolean pointEmpty, boolean svEmpty) {
-        boolean hasGroupSheets = !GroupStatExcelExport.sheetSourcesFromSession().isEmpty();
-        setVisible(pointButton, !pointEmpty || hasGroupSheets);
-        setVisible(svButton, !svEmpty || hasGroupSheets);
+        setVisible(pointButton, !pointEmpty || hasIncludedSampleGroups());
+        setVisible(svButton, !svEmpty || hasIncludedSampleGroups());
     }
 
-    /** Signal-only sessions: expose Excel for group sheets without touching other state. */
+    /** Kept for ModeHost callback compatibility; visibility follows table emptiness. */
     public void showButtonsForGroupSheets() {
-        if (!GroupStatExcelExport.sheetSourcesFromSession().isEmpty()) {
-            refreshButtonVisibility(true, true);
-        }
+        // No session-wide group-stat dump anymore — leave Point/SV visibility alone.
     }
 
     private static void setVisible(Button button, boolean visible) {
@@ -106,33 +115,20 @@ public final class ExportCoordinator {
     }
 
     public void exportVariantsToExcel(boolean structural) {
-        boolean hasGroupSheets = !GroupStatExcelExport.sheetSourcesFromSession().isEmpty();
-        if (structural) {
-            SvVariantTable table = svTable.get();
-            if ((table == null
-                    || table.getDisplayedAllRows() == null
-                    || table.getDisplayedAllRows().isEmpty())
-                    && !hasGroupSheets) {
-                showExcelInfo("No variants available to export.");
-                return;
-            }
-        } else {
-            VariantTable table = pointTable.get();
-            if ((table == null
-                    || (isEmpty(table.getDisplayedCodingRows())
-                        && isEmpty(table.getDisplayedIntronicRows())
-                        && isEmpty(table.getDisplayedIntergenicRows())))
-                    && !hasGroupSheets) {
-                showExcelInfo("No variants available to export.");
-                return;
-            }
+        if (!hasAnythingToExport(structural)) {
+            AppDialog.info(
+                stageSupplier.get(),
+                "Export to Excel",
+                null,
+                "No analysis results available to export.");
+            return;
         }
 
         FileChooser chooser = new FileChooser();
-        chooser.setTitle("Export Variants to Excel");
+        chooser.setTitle("Export current analysis to Excel");
         chooser.getExtensionFilters().add(
             new FileChooser.ExtensionFilter("Excel Workbook", "*.xlsx"));
-        chooser.setInitialFileName(structural ? "structural_variants.xlsx" : "variants.xlsx");
+        chooser.setInitialFileName(structural ? "structural_analysis.xlsx" : "analysis.xlsx");
         File lastDir = UserPreferences.getLastDirectory("XLSX");
         if (lastDir != null) {
             try {
@@ -169,6 +165,23 @@ public final class ExportCoordinator {
         Platform.runLater(() -> startExcelExportTask(path, exportSv));
     }
 
+    private boolean hasAnythingToExport(boolean structural) {
+        if (isGroupComparisonToolSelected()) {
+            return activeGroupComparisonResult() != null;
+        }
+        if (structural) {
+            SvVariantTable table = svTable.get();
+            return table != null
+                && table.getDisplayedAllRows() != null
+                && !table.getDisplayedAllRows().isEmpty();
+        }
+        VariantTable table = pointTable.get();
+        return table != null
+            && (!isEmpty(table.getDisplayedCodingRows())
+                || !isEmpty(table.getDisplayedIntronicRows())
+                || !isEmpty(table.getDisplayedIntergenicRows()));
+    }
+
     private void startExcelExportTask(Path path, boolean exportSv) {
         final ThreadRunner.RunnerTask[] taskRef = new ThreadRunner.RunnerTask[1];
         Stage stage = stageSupplier.get();
@@ -180,9 +193,8 @@ public final class ExportCoordinator {
                     List<VariantTableExcelWriter.SheetSource> sheetsToWrite = exportSv
                         ? buildSvExcelSheets()
                         : buildPointExcelSheets();
-                    appendGroupComparisonSheets(sheetsToWrite);
                     if (sheetsToWrite.isEmpty()) {
-                        return new IOException("No variants available to export.");
+                        return new IOException("No analysis results available to export.");
                     }
                     reportExcelProgress(taskRef[0], "Writing rows…", 5, 100);
                     VariantTableExcelWriter.write(
@@ -200,15 +212,11 @@ public final class ExportCoordinator {
             },
             error -> {
                 if (error != null) {
-                    Alert alert = new Alert(Alert.AlertType.ERROR);
-                    alert.setTitle("Export to Excel");
-                    alert.setHeaderText("Failed to write Excel file");
-                    alert.setContentText(
+                    AppDialog.info(
+                        stage,
+                        "Export to Excel",
+                        "Failed to write Excel file",
                         error.getMessage() != null ? error.getMessage() : error.toString());
-                    if (stage != null) {
-                        alert.initOwner(stage);
-                    }
-                    alert.showAndWait();
                 }
             });
     }
@@ -222,106 +230,103 @@ public final class ExportCoordinator {
         LoadingManager.get().setProgress(current, total);
     }
 
-    private void showExcelInfo(String message) {
-        Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.setTitle("Export to Excel");
-        alert.setHeaderText(null);
-        alert.setContentText(message);
-        Stage stage = stageSupplier.get();
-        if (stage != null) {
-            alert.initOwner(stage);
-        }
-        alert.showAndWait();
-    }
-
     private static boolean isEmpty(ObservableList<?> rows) {
         return rows == null || rows.isEmpty();
     }
 
+    private boolean isGroupComparisonToolSelected() {
+        String tab = activeToolTabText.get();
+        return tab != null && tab.equalsIgnoreCase("Group comparison");
+    }
+
+    private GroupStatResult activeGroupComparisonResult() {
+        AnalysisMode mode = activeMutationMode.get();
+        if (mode == null) {
+            mode = AnalysisMode.MUTATIONS_POINT;
+        }
+        AnalysisSession session = AnalysisSession.get();
+        GroupStatResult filtered = session.getFilteredResult(mode);
+        if (filtered != null && filtered.rows() != null && !filtered.rows().isEmpty()) {
+            return filtered;
+        }
+        return null;
+    }
+
     private List<VariantTableExcelWriter.SheetSource> buildPointExcelSheets() {
+        if (isGroupComparisonToolSelected()) {
+            return GroupStatExcelExport.sheetSources(activeGroupComparisonResult());
+        }
         VariantTable table = pointTable.get();
         if (table == null) {
             return List.of();
         }
         VariantFilter filter = table.getDisplayFilter();
-        List<VariantTableExcelWriter.SheetSource> sheets = new ArrayList<>();
-        addBuiltSheet(sheets, VariantExcelExportBuilder.pointSheet(
-            "Coding", table.getDisplayedCodingRows(), filter, false));
-        addBuiltSheet(sheets, VariantExcelExportBuilder.pointSheet(
-            "Intronic", table.getDisplayedIntronicRows(), filter, false));
-        addBuiltSheet(sheets, VariantExcelExportBuilder.pointSheet(
-            "Intergenic", table.getDisplayedIntergenicRows(), filter, true));
-
         List<TableRow> allPointRows = mergeTableRows(
             table.getDisplayedCodingRows(),
             table.getDisplayedIntronicRows(),
             table.getDisplayedIntergenicRows());
-        addSampleGroupSheets(sheets, allPointRows, filter, false);
-        return sheets;
+        return buildVariantSheets(allPointRows, filter, false);
     }
 
     private List<VariantTableExcelWriter.SheetSource> buildSvExcelSheets() {
+        if (isGroupComparisonToolSelected()) {
+            return GroupStatExcelExport.sheetSources(activeGroupComparisonResult());
+        }
         SvVariantTable table = svTable.get();
         if (table == null) {
             return List.of();
         }
-        VariantFilter filter = table.getDisplayFilter();
-        List<TableRow> rows = table.getDisplayedAllRows();
-        List<VariantTableExcelWriter.SheetSource> sheets = new ArrayList<>();
-        addBuiltSheet(sheets, VariantExcelExportBuilder.structuralSheet(
-            "Structural", rows, filter));
-        addSampleGroupSheets(sheets, rows, filter, true);
-        return sheets;
+        return buildVariantSheets(table.getDisplayedAllRows(), table.getDisplayFilter(), true);
     }
 
-    private void addSampleGroupSheets(
-            List<VariantTableExcelWriter.SheetSource> sheets,
+    /**
+     * No included groups → one "Results" sheet. With groups → one sheet per group only.
+     */
+    private List<VariantTableExcelWriter.SheetSource> buildVariantSheets(
             List<TableRow> rows,
             VariantFilter filter,
             boolean structural) {
         if (rows == null || rows.isEmpty()) {
-            return;
+            return List.of();
         }
-        SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
-        List<SampleGroup> groups = registry != null ? registry.getSampleGroups() : List.of();
-        if (groups == null || groups.isEmpty()) {
-            return;
+        List<VariantTableExcelWriter.SheetSource> sheets = new ArrayList<>();
+        if (!hasIncludedSampleGroups()) {
+            VariantTableExcelWriter.SheetSource results = structural
+                ? VariantExcelExportBuilder.structuralSheet("Results", rows, filter)
+                : VariantExcelExportBuilder.pointSheet("Results", rows, filter, true);
+            addBuiltSheet(sheets, results);
+            return sheets;
         }
         HashSet<String> usedNames = new HashSet<>();
-        for (VariantTableExcelWriter.SheetSource existing : sheets) {
-            if (existing != null && existing.name() != null) {
-                usedNames.add(existing.name().toLowerCase(Locale.ROOT));
-            }
+        for (VariantTableExcelWriter.SheetSource sheet :
+            GroupExcelSheets.forEachSampleGroup(
+                usedNames,
+                (sheetName, group) -> {
+                    var sampleFilter = VariantExcelExportBuilder.sampleInGroup(group);
+                    if (structural) {
+                        return VariantExcelExportBuilder.structuralSheet(
+                            sheetName, rows, filter, sampleFilter);
+                    }
+                    return VariantExcelExportBuilder.pointSheet(
+                        sheetName, rows, filter, true, sampleFilter);
+                })) {
+            addBuiltSheet(sheets, sheet);
         }
-        for (SampleGroup group : groups) {
-            if (group == null) {
-                continue;
-            }
-            String sheetName = uniqueGroupSheetName(group.getName(), usedNames);
-            usedNames.add(sheetName.toLowerCase(Locale.ROOT));
-            var sampleFilter = VariantExcelExportBuilder.sampleInGroup(group);
-            if (structural) {
-                addBuiltSheet(sheets, VariantExcelExportBuilder.structuralSheet(
-                    sheetName, rows, filter, sampleFilter));
-            } else {
-                addBuiltSheet(sheets, VariantExcelExportBuilder.pointSheet(
-                    sheetName, rows, filter, true, sampleFilter));
-            }
-        }
+        return sheets;
     }
 
-    private static String uniqueGroupSheetName(String groupName, Set<String> usedLower) {
-        String base = (groupName != null && !groupName.isBlank()) ? groupName.trim() : "Group";
-        if (usedLower.contains(base.toLowerCase(Locale.ROOT))) {
-            base = "Group - " + base;
+    private static boolean hasIncludedSampleGroups() {
+        SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+        List<SampleGroup> groups = registry != null ? registry.getSampleGroups() : List.of();
+        if (groups == null) {
+            return false;
         }
-        String candidate = base;
-        int n = 2;
-        while (usedLower.contains(candidate.toLowerCase(Locale.ROOT))) {
-            candidate = base + " (" + n + ")";
-            n++;
+        for (SampleGroup group : groups) {
+            if (group != null && group.isIncludedInProject()) {
+                return true;
+            }
         }
-        return candidate;
+        return false;
     }
 
     @SafeVarargs
@@ -344,54 +349,6 @@ public final class ExportCoordinator {
             VariantTableExcelWriter.SheetSource sheet) {
         if (sheet != null) {
             sheets.add(sheet);
-        }
-    }
-
-    private static void appendGroupComparisonSheets(
-            List<VariantTableExcelWriter.SheetSource> sheets) {
-        if (sheets == null) {
-            return;
-        }
-        HashSet<String> used = new HashSet<>();
-        for (VariantTableExcelWriter.SheetSource existing : sheets) {
-            if (existing != null && existing.name() != null) {
-                used.add(existing.name().toLowerCase(Locale.ROOT));
-            }
-        }
-        for (VariantTableExcelWriter.SheetSource sheet : GroupStatExcelExport.sheetSourcesFromSession()) {
-            if (sheet == null) {
-                continue;
-            }
-            String name = sheet.name() != null ? sheet.name() : "Group";
-            String unique = name;
-            int n = 2;
-            while (used.contains(unique.toLowerCase(Locale.ROOT))) {
-                unique = name + " (" + n + ")";
-                n++;
-            }
-            used.add(unique.toLowerCase(Locale.ROOT));
-            final String sheetName = unique;
-            sheets.add(new VariantTableExcelWriter.SheetSource() {
-                @Override
-                public String name() {
-                    return sheetName;
-                }
-
-                @Override
-                public List<String> headers() {
-                    return sheet.headers();
-                }
-
-                @Override
-                public int estimatedRows() {
-                    return sheet.estimatedRows();
-                }
-
-                @Override
-                public void writeRows(java.util.function.Consumer<List<String>> rowConsumer) {
-                    sheet.writeRows(rowConsumer);
-                }
-            });
         }
     }
 }

@@ -125,15 +125,7 @@ public final class SignalComparisonFilter {
         result.summary() != null ? result.summary() : "Signal",
         filtered.size(),
         rows.size());
-    return new GroupStatResult(
-        result.mode(),
-        result.groupIds(),
-        result.baselineGroupId(),
-        filtered,
-        summary,
-        result.methodStrip(),
-        result.signalChannels(),
-        result.channelValuesByUnit());
+    return result.withRows(filtered, summary);
   }
 
   /** Legacy: presence = any finite value (no thresholds). */
@@ -397,7 +389,7 @@ public final class SignalComparisonFilter {
       return present;
     }
     // Compact SSOT is already NaN-masked — ignore thr. Sparse collect still uses thr.
-    // Require hasValue so missingDefault fills (e.g. LOH matrix 0.0) are not “present”.
+    // Require hasValue so missingDefault fills (e.g. event matrix 0.0) are not “present”.
     boolean applyThr = thresholds != null && thresholds.isEnabled()
         && !(grid instanceof CompactTableGrid);
     for (SampleTrack track : tracks) {
@@ -411,8 +403,8 @@ public final class SignalComparisonFilter {
       if (applyThr && !thresholds.passes(v)) {
         continue;
       }
-      // LOH binary grids may store explicit 0 for non-LOH; that is not “present”.
-      if (v == 0.0 && thresholds != null && thresholds.isLohOnly()) {
+      // Event-hit grids may store explicit 0 for non-hits; that is not “present”.
+      if (v == 0.0 && thresholds != null && thresholds.isPositiveOnly()) {
         continue;
       }
       present.add(track);
@@ -527,7 +519,7 @@ public final class SignalComparisonFilter {
       }
     }
     for (GroupStatResult.GroupSummary g : row.groups()) {
-      if (g == null || g.groupName() == null) {
+      if (g == null || g.groupName() == null || SignalAnnotator.isCohortExpandSummary(g)) {
         continue;
       }
       SampleTrack track = byName.get(g.groupName());

@@ -245,10 +245,10 @@ public class AppDialog {
     // Linux/GTK: after a WINDOW_MODAL child closes, restore focus to the owner
     // synchronously so a following native FileChooser parents to the frontmost
     // Stage (runLater races and can leave MainApp covering Analysis).
-    if (owner instanceof Stage ownerStage && ownerStage.isShowing()) {
+    if (owner instanceof Stage ownerStage && ownerStage.isShowing() && !ownerStage.isIconified()) {
       ownerStage.toFront();
       ownerStage.requestFocus();
-    } else if (MainApp.stage != null && MainApp.stage.isShowing()) {
+    } else if (MainApp.stage != null && MainApp.stage.isShowing() && !MainApp.stage.isIconified()) {
       MainApp.stage.toFront();
       MainApp.stage.requestFocus();
     }

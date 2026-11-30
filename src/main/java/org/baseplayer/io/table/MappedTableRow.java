@@ -13,7 +13,8 @@ public record MappedTableRow(
     Double minorCn,
     Double majorCn,
     Double totalCn,
-    Double score) {
+    Double score,
+    String genotype) {
 
   public MappedTableRow {
     if (chromosome == null || chromosome.isBlank()) {

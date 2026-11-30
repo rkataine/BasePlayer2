@@ -6,7 +6,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
-import org.baseplayer.analysis.allelecn.LohFromAlleleCn;
+import org.baseplayer.analysis.allelecn.AlleleCnEvent;
 import org.baseplayer.analysis.grid.FeatureValueBundle;
 import org.baseplayer.analysis.grid.FeatureValueMatrix;
 import org.baseplayer.analysis.groupstat.GroupStatResult;
@@ -15,8 +15,7 @@ import org.baseplayer.samples.SampleTrack;
 
 /**
  * CNV-style direction for Allele CN annotation rows (table readability).
- * LOH matches {@link LohFromAlleleCn#binary()} (same as aggregate band);
- * gain threshold matches aggregate Allele-CN recurrence (total ≥ 2.5).
+ * Classification is delegated to {@link AlleleCnEvent}.
  */
 public enum SignalEventDirection {
   NONE("—"),
@@ -25,11 +24,9 @@ public enum SignalEventDirection {
   LOH("LOH");
 
   /** Total CN at/above this counts as gain. */
-  public static final double GAIN_TOTAL_CN = 2.5;
+  public static final double GAIN_TOTAL_CN = AlleleCnEvent.GAIN_TOTAL_CN;
   /** Total CN at/below this counts as loss (when not LOH), e.g. homozygous deletion 0/0. */
-  public static final double LOSS_TOTAL_CN = 1.5;
-  /** Same epsilon as {@link LohFromAlleleCn#binary()}. */
-  private static final double LOH_EPSILON = 0.0;
+  public static final double LOSS_TOTAL_CN = AlleleCnEvent.LOSS_TOTAL_CN;
 
   private final String label;
 
@@ -113,38 +110,21 @@ public enum SignalEventDirection {
     }
   }
 
-  /**
-   * Classify from minor/major allele copy numbers.
-   * <ul>
-   *   <li>LOH — minor lost and major remains (0/1, 0/2, …); same as {@link LohFromAlleleCn}</li>
-   *   <li>Gain — total CN ≥ {@link #GAIN_TOTAL_CN}</li>
-   *   <li>Loss — low total without LOH (e.g. homozygous deletion 0/0)</li>
-   * </ul>
-   */
+  /** Classify from minor/major allele copy numbers via {@link AlleleCnEvent}. */
   public static SignalEventDirection fromAlleleCn(Double minor, Double major) {
-    double mi = minor != null && Double.isFinite(minor) ? minor : Double.NaN;
-    double ma = major != null && Double.isFinite(major) ? major : Double.NaN;
-    if (!Double.isFinite(mi) && !Double.isFinite(ma)) {
+    return fromEvent(AlleleCnEvent.fromAlleleCn(minor, major));
+  }
+
+  public static SignalEventDirection fromEvent(AlleleCnEvent event) {
+    if (event == null) {
       return NONE;
     }
-    if (!Double.isFinite(mi)) {
-      mi = 0.0;
-    }
-    if (!Double.isFinite(ma)) {
-      ma = 0.0;
-    }
-    // LohFromAlleleCn.binary(): minor lost, major remains (0/1 and 0/2 are both LOH).
-    if (mi <= LOH_EPSILON && ma > LOH_EPSILON) {
-      return LOH;
-    }
-    double total = mi + ma;
-    if (total >= GAIN_TOTAL_CN) {
-      return GAIN;
-    }
-    if (total <= LOSS_TOTAL_CN) {
-      return LOSS;
-    }
-    return NONE;
+    return switch (event) {
+      case GAIN -> GAIN;
+      case LOSS -> LOSS;
+      case LOH -> LOH;
+      case NONE -> NONE;
+    };
   }
 
   /** Resolve minor/major from a multi-channel annotation result row. */
@@ -285,14 +265,6 @@ public enum SignalEventDirection {
     if (rows.size() == result.rows().size()) {
       return result;
     }
-    return new GroupStatResult(
-        result.mode(),
-        result.groupIds(),
-        result.baselineGroupId(),
-        rows,
-        result.summary(),
-        result.methodStrip(),
-        result.signalChannels(),
-        result.channelValuesByUnit());
+    return result.withRows(rows, result.summary());
   }
 }

@@ -10,11 +10,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
 
-import org.baseplayer.genome.ReferenceGenomeService;
 import org.baseplayer.samples.Sample;
 import org.baseplayer.samples.SampleTrack;
 import org.baseplayer.services.ServiceRegistry;
-import org.baseplayer.variant.annotation.VariantAnnotator;
 
 /**
  * Sorted linked list of variants by genomic position.
@@ -90,11 +88,6 @@ public class VariantList {
     private final ArrayList<VariantNode> visibleByPosition = new ArrayList<>();
     /** Drawable spanning SVs in genomic order. */
     private final ArrayList<VariantNode> visibleSvByPosition = new ArrayList<>();
-    /**
-     * Synthetic LOH AA/BB region nodes for the current visible-chain filter.
-     * Not part of the VCF linked list; rebuilt with the visible chain.
-     */
-    private List<VariantNode> lohRegions = List.of();
     /** Stable key of the filter used to build the visible chain; null if unset/dirty. */
     private String visibleFilterKey;
     /** Bumped on every visible-chain clear/rebuild so draw seekers can detect staleness. */
@@ -353,7 +346,6 @@ public class VariantList {
         visibleHead = null;
         visibleByPosition.clear();
         visibleSvByPosition.clear();
-        // Keep lohRegions — calculated LOH spans are independent of the visible chain.
         visibleFilterKey = null;
         visibleChainGeneration++;
         // Mutations and filter rebuilds both go through here; drop stale gene→sample unions.
@@ -376,7 +368,7 @@ public class VariantList {
      * Rebuild {@link VariantNode#nextVisible}/{@link VariantNode#prevVisible} and seek indexes
      * for {@code filter}. A node is visible if it passes node-level checks and has at least one
      * sample call passing sample thresholds (same rule as drawing). Same path for AF/GQ and
-     * genotype roles (het/hom/present) — LOH regions are never built here.
+     * genotype roles (het/hom/present).
      */
     public void rebuildVisibleChain(VariantFilter filter) {
         rebuildForComparison(filter, null);
@@ -384,7 +376,7 @@ public class VariantList {
 
     /**
      * Visible-chain rebuild with optional progress (bench / legacy callers). Same filter
-     * semantics as {@link #rebuildVisibleChain}; does not call LOH region builder.
+     * semantics as {@link #rebuildVisibleChain}.
      */
     public void rebuildForComparison(VariantFilter filter, ComparisonProgress progress) {
         synchronized (this) {
@@ -393,8 +385,6 @@ public class VariantList {
     }
 
     private void rebuildForComparisonUnlocked(VariantFilter filter, ComparisonProgress progress) {
-        // Basic visible-chain rebuild only. LOH regions are never built here —
-        // call {@link #calculateLohRegions} explicitly (Calculate LOH button).
         if (progress != null) {
             progress.setStage("Filtering sites", 0.0, 1.0);
         }
@@ -447,113 +437,7 @@ public class VariantList {
         if (progress != null) {
             progress.reportNodes(processed);
         }
-        // Keep any previously calculated LOH regions; filter rebuild does not touch them.
         visibleFilterKey = filterKeyOf(filter);
-    }
-
-    /**
-     * On-demand LOH region calling (Calculate LOH). Builds synthetic LOH_AA / LOH_BB
-     * span nodes like an SV list — does not mutate marker genotypes. No-op when the
-     * filter is not configured with heterozygous + homozygous LOH roles.
-     */
-    public void calculateLohRegions(VariantFilter filter) {
-        calculateLohRegions(filter, null);
-    }
-
-    public void calculateLohRegions(VariantFilter filter, ComparisonProgress progress) {
-        synchronized (this) {
-            calculateLohRegionsUnlocked(filter, progress);
-        }
-    }
-
-    /** Drop calculated LOH spans (e.g. roles cleared). */
-    public void clearLohRegions() {
-        synchronized (this) {
-            lohRegions = List.of();
-        }
-    }
-
-    private void calculateLohRegionsUnlocked(VariantFilter filter, ComparisonProgress progress) {
-        VariantFilter lohFilter = resolveLohFilter(filter);
-        LohTiming timing = LohTiming.startIfEnabled(chromosome, lohFilter);
-        if (lohFilter == null) {
-            lohRegions = List.of();
-            if (timing != null) {
-                timing.count("nodes", size);
-                timing.count("regions", 0);
-                timing.finish();
-            }
-            return;
-        }
-        if (progress != null) {
-            progress.setStage("Collecting LOH sites", 0.0, 0.7);
-        }
-        if (timing != null) {
-            timing.count("nodes", size);
-            timing.begin("collect");
-        }
-        List<VariantNode> built = LohRegionBuilder.buildFromList(head, lohFilter, progress);
-        if (timing != null) {
-            timing.end("collect");
-            timing.begin("annotate");
-        }
-        if (progress != null) {
-            progress.setStage("Annotating LOH", 0.7, 1.0);
-        }
-        applyLohRegionsUnlocked(built, lohFilter, progress);
-        if (timing != null) {
-            timing.end("annotate");
-            timing.count("regions", lohRegions.size());
-            timing.finish();
-        }
-    }
-
-    private static VariantFilter resolveLohFilter(VariantFilter filter) {
-        if (filter == null || !filter.isLohMode()) {
-            return null;
-        }
-        if (filter.hasClassSlices()) {
-            VariantFilter point = filter.getPointSlice();
-            VariantFilter sv = filter.getSvSlice();
-            if (point != null && point.isLohMode()) {
-                return point;
-            }
-            if (sv != null && sv.isLohMode()) {
-                return sv;
-            }
-        }
-        return filter;
-    }
-
-    private void applyLohRegionsUnlocked(
-            List<VariantNode> built, VariantFilter lohFilter, ComparisonProgress progress) {
-        if (built == null || built.isEmpty()) {
-            lohRegions = List.of();
-            return;
-        }
-        for (VariantNode region : built) {
-            region.setDisplayCache(
-                visibleChainGeneration, lohFilter.buildDisplayByTrack(region));
-        }
-        lohRegions = List.copyOf(built);
-        if (annotated && !lohRegions.isEmpty()) {
-            try {
-                ReferenceGenomeService ref =
-                    ServiceRegistry.getInstance().getReferenceGenomeService();
-                new VariantAnnotator(ref).annotateLohRegions(this, chromosome, progress);
-            } catch (RuntimeException ignored) {
-                // Genes may be unavailable; table still shows unannotated regions.
-            }
-        } else if (!lohRegions.isEmpty()) {
-            // Annotate spans even when the point/SV list was not annotated yet —
-            // LOH regions are independent of marker annotation state.
-            try {
-                ReferenceGenomeService ref =
-                    ServiceRegistry.getInstance().getReferenceGenomeService();
-                new VariantAnnotator(ref).annotateLohRegions(this, chromosome, progress);
-            } catch (RuntimeException ignored) {
-            }
-        }
     }
 
     /**
@@ -609,10 +493,6 @@ public class VariantList {
             if (!isDisplayEligible(node, candidate, filter, failedLineages)) {
                 return false;
             }
-            if (VariantTypeVisuals.isLohRegion(node.type)) {
-                solid[0] = candidate;
-                return true;
-            }
             if (!candidate.isUiOverlay()) {
                 solid[0] = candidate;
                 return true;
@@ -656,11 +536,8 @@ public class VariantList {
         if (!filter.passesSampleThresholds(node, candidate)) {
             return false;
         }
-        if (!VariantTypeVisuals.isLohRegion(node.type) && node.isHomozygousRef(candidate)) {
+        if (node.isHomozygousRef(candidate)) {
             return false;
-        }
-        if (VariantTypeVisuals.isLohRegion(node.type)) {
-            return true;
         }
         return filter.passesSampleGroupConstraint(node, candidate, failedLineages);
     }
@@ -688,7 +565,7 @@ public class VariantList {
                 if (call == null) {
                     continue;
                 }
-                if (!VariantTypeVisuals.isLohRegion(node.type) && node.isHomozygousRef(call)) {
+                if (node.isHomozygousRef(call)) {
                     continue;
                 }
                 Integer idx = entry.getValue();
@@ -720,15 +597,6 @@ public class VariantList {
             into.set(idx);
         });
         return into.cardinality() - before;
-    }
-
-    /**
-     * No-op. Missing child genotypes are implied as AA in
-     * {@link LohRegionBuilder} / {@link VariantFilter#listDisplayCalls} without
-     * mutating marker nodes.
-     */
-    public void ensureLohAaCalls(VariantFilter filter) {
-        // retained for call-site compatibility
     }
 
     /**
@@ -1192,14 +1060,6 @@ public class VariantList {
         return visibleSvByPosition;
     }
 
-    /**
-     * Synthetic LOH AA/BB region spans for the current visible-chain filter.
-     * Empty when not in LOH mode. Not part of the VCF linked list.
-     */
-    public List<VariantNode> getLohRegions() {
-        return lohRegions != null ? lohRegions : List.of();
-    }
-
     public String getVisibleFilterKey() {
         return visibleFilterKey;
     }
@@ -1554,18 +1414,6 @@ public class VariantList {
             node.clearInfoForDispose();
             node = next;
         }
-        for (VariantNode node : lohRegions) {
-            if (node == null) {
-                continue;
-            }
-            node.next = null;
-            node.nextVisible = null;
-            node.prevVisible = null;
-            node.annotation = null;
-            node.clearDisplayCache();
-            node.clearSamplesForDispose();
-            node.clearInfoForDispose();
-        }
         head = null;
         tail = null;
         size = 0;
@@ -1581,7 +1429,6 @@ public class VariantList {
         vcfCountWhenLoaded = 0;
         streamAlleleRunStart = null;
         streamAlleleRunPrev = null;
-        lohRegions = List.of();
     }
     
     /**
@@ -1809,12 +1656,6 @@ public class VariantList {
                 types.add(current.type);
             }
             current = current.next;
-        }
-        // Synthetic LOH regions sit outside the VCF linked list.
-        for (VariantNode region : getLohRegions()) {
-            if (region != null && region.type != null && region.hasUiVisibleSample()) {
-                types.add(region.type);
-            }
         }
         return types;
     }

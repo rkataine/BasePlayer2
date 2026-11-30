@@ -108,11 +108,15 @@ public final class ComparisonContext {
   }
 
   /**
-   * True when the registry has exactly one included named group — ungrouped
-   * samples participate as {@link #OTHER_GROUP_NAME}.
+   * True when exactly one included named group exists <em>and</em> at least one
+   * included track is ungrouped — those tracks form the virtual
+   * {@link #OTHER_GROUP_NAME} cohort. If every sample sits in that one group,
+   * Other is not invented (avoids empty ghost splits on the aggregate canvas).
    */
   public static boolean usesAutoOther(SampleRegistry registry) {
-    return registry != null && registry.getIncludedSampleGroups().size() == 1;
+    return registry != null
+        && registry.getIncludedSampleGroups().size() == 1
+        && !ungroupedTracks(registry).isEmpty();
   }
 
   public static SampleGroup otherGroup() {
@@ -347,11 +351,7 @@ public final class ComparisonContext {
       }
       SignalValueKind kind;
       try {
-        String kindName = row.signalValueKind;
-        if ("ALLELE_CN_LOH".equals(kindName)) {
-          kindName = SignalValueKind.TABLE_LOH.name();
-        }
-        kind = SignalValueKind.valueOf(kindName);
+        kind = parseSignalKind(row.signalValueKind);
       } catch (IllegalArgumentException ex) {
         continue;
       }
@@ -382,9 +382,12 @@ public final class ComparisonContext {
       session.setActiveSignalDatasetId(dataset.getId());
       ProjectDocument.AnalysisComparisonSpec settings =
           row.settings != null ? row.settings : new ProjectDocument.AnalysisComparisonSpec();
-      // Kind lives on the dataset row; copy into nested settings for flat loader.
+      // Kind lives on the dataset row; copy into nested settings for flat loader
+      // (keeps the legacy LOH name so the flat loader migrates directions to {LOH}).
       if (settings.signalValueKind == null) {
-        settings.signalValueKind = kind.name();
+        settings.signalValueKind = isLegacyLohKind(row.signalValueKind)
+            ? row.signalValueKind
+            : kind.name();
       }
       loadFlatSignalSettings(settings);
       if (firstId == null) {
@@ -408,11 +411,7 @@ public final class ComparisonContext {
     SignalValueKind kind = null;
     if (spec.signalValueKind != null) {
       try {
-        String kindName = spec.signalValueKind;
-        if ("ALLELE_CN_LOH".equals(kindName)) {
-          kindName = SignalValueKind.TABLE_LOH.name();
-        }
-        kind = SignalValueKind.valueOf(kindName);
+        kind = parseSignalKind(spec.signalValueKind);
       } catch (IllegalArgumentException ignored) {
         // fall through
       }
@@ -443,7 +442,6 @@ public final class ComparisonContext {
       return "Signal";
     }
     return switch (kind) {
-      case TABLE_LOH -> "LOH";
       case BAM_METHYL -> "Methylation";
       case BED_SCORES -> "BED";
       case BED_ANY -> "Features";
@@ -457,8 +455,6 @@ public final class ComparisonContext {
       return false;
     }
     return switch (kind) {
-      case TABLE_LOH ->
-          org.baseplayer.analysis.source.AlleleCnLohValueSource.trackHasAlleleCn(track);
       case TABLE_VALUES ->
           org.baseplayer.analysis.source.MappedTableValueSource.trackHasValueTable(track)
               || org.baseplayer.analysis.source.MultiChannelMappedTableSource.trackHasPayload(track);
@@ -477,12 +473,7 @@ public final class ComparisonContext {
     SignalSourceSpec signal = AnalysisSession.get().getSignalSpec();
     if (spec.signalValueKind != null) {
       try {
-        String kind = spec.signalValueKind;
-        // Migrated away from Signal-tab CN importer → opened mapped tables.
-        if ("ALLELE_CN_LOH".equals(kind)) {
-          kind = SignalValueKind.TABLE_LOH.name();
-        }
-        signal.setValueKind(SignalValueKind.valueOf(kind));
+        signal.setValueKind(parseSignalKind(spec.signalValueKind));
       } catch (IllegalArgumentException ignored) {
         // keep default
       }
@@ -579,6 +570,23 @@ public final class ComparisonContext {
     loadValueThresholds(spec);
     loadSignalComparison(spec);
     loadAllowedEventDirections(spec);
+    if (isLegacyLohKind(spec.signalValueKind)) {
+      // Legacy LOH-only product → table values filtered to the LOH event type.
+      signal.setAllowedEventDirections(EnumSet.of(SignalEventDirection.LOH));
+    }
+  }
+
+  /** Pre-unification LOH-only kinds (saved projects). */
+  private static boolean isLegacyLohKind(String name) {
+    return "TABLE_LOH".equals(name) || "ALLELE_CN_LOH".equals(name);
+  }
+
+  /** Parse a persisted kind name; legacy LOH kinds map to {@link SignalValueKind#TABLE_VALUES}. */
+  private static SignalValueKind parseSignalKind(String name) {
+    if (isLegacyLohKind(name)) {
+      return SignalValueKind.TABLE_VALUES;
+    }
+    return SignalValueKind.valueOf(name);
   }
 
   private static void loadAllowedEventDirections(ProjectDocument.AnalysisComparisonSpec spec) {
@@ -609,8 +617,7 @@ public final class ComparisonContext {
         && spec.valueMax == null
         && spec.valueMiddle == null
         && spec.valueMinAbsFromMiddle == null
-        && spec.valueMaxRows == null
-        && spec.valueLohOnly == null) {
+        && spec.valueMaxRows == null) {
       return;
     }
     SignalValueThresholds v = new SignalValueThresholds();
@@ -631,9 +638,6 @@ public final class ComparisonContext {
     }
     if (spec.valueMaxRows != null) {
       v.setMaxRows(spec.valueMaxRows);
-    }
-    if (spec.valueLohOnly != null) {
-      v.setLohOnly(spec.valueLohOnly);
     }
     AnalysisSession.get().setValueThresholds(v);
   }
@@ -781,7 +785,6 @@ public final class ComparisonContext {
     spec.valueMiddle = v.getMiddle();
     spec.valueMinAbsFromMiddle = v.getMinAbsFromMiddle();
     spec.valueMaxRows = v.getMaxRows();
-    spec.valueLohOnly = v.isLohOnly();
   }
 
   private static void writeSignalComparison(ProjectDocument.AnalysisComparisonSpec spec) {

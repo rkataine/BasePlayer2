@@ -166,12 +166,8 @@ public final class AnalysisManagerFacade {
             EnumSet<VcfVariantType> svAllowed = sv.getAllowedTypes() == null || sv.getAllowedTypes().isEmpty()
                 ? EnumSet.noneOf(VcfVariantType.class)
                 : EnumSet.copyOf(sv.getAllowedTypes());
-            EnumSet<VcfVariantType> lohTypes = EnumSet.noneOf(VcfVariantType.class);
             for (VcfVariantType type : types) {
-                if (VariantTypeVisuals.isLohRegion(type)) {
-                    // Synthetic — not part of Point/SV load filters.
-                    lohTypes.add(type);
-                } else if (VariantTypeVisuals.isStructural(type)) {
+                if (VariantTypeVisuals.isStructural(type)) {
                     svAllowed.add(type);
                 } else {
                     pointAllowed.add(type);
@@ -183,11 +179,6 @@ public final class AnalysisManagerFacade {
 
             vcfManager.unionSessionAvailableFilters(types, null);
             vcfManager.ensureCanvasTypesVisible(types);
-            // LOH arcs need no VCF reload; just keep them canvas-visible.
-            if (!lohTypes.isEmpty() && lohTypes.containsAll(types)) {
-                vcfManager.refreshCanvasesForTypeVisibility();
-                return;
-            }
             vcfManager.setCurrentFilterForNextLoad(target);
 
             if (controller != null) {

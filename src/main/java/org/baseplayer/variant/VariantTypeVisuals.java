@@ -15,16 +15,12 @@ import javafx.scene.paint.Color;
  */
 public final class VariantTypeVisuals {
 
-  /** Top-level Variant Manager mode: point mutations vs structural variants vs LOH. */
+  /** Top-level Variant Manager mode: point mutations vs structural variants. */
   public enum VariantClass {
     POINT,
-    STRUCTURAL,
-    LOH;
+    STRUCTURAL;
 
     public static VariantClass of(VcfVariantType type) {
-      if (isLohRegion(type)) {
-        return LOH;
-      }
       return isStructural(type) ? STRUCTURAL : POINT;
     }
 
@@ -76,8 +72,6 @@ public final class VariantTypeVisuals {
       case SV_CNV_GAIN -> "Gain";
       case SV_CNV_LOSS -> "Loss";
       case SV_CNV_NEUTRAL -> "Neutral";
-      case LOH_AA -> "LOH AA";
-      case LOH_BB -> "LOH BB";
       case COMPLEX -> "Complex";
     };
   }
@@ -103,15 +97,7 @@ public final class VariantTypeVisuals {
       case SV_CNV_GAIN -> Color.web("#DC2626");
       case SV_CNV_LOSS -> Color.web("#2563EB");
       case SV_CNV_NEUTRAL -> Color.web("#9CA3AF");
-      // Cool AA vs warm BB for LOH region spans
-      case LOH_AA -> Color.web("#3B82F6");
-      case LOH_BB -> Color.web("#F97316");
     };
-  }
-
-  /** Faint red for LOH-mode homozygous REF (AA / 0/0) alleles on sample tracks. */
-  public static Color lohAaColor() {
-    return Color.rgb(220, 90, 90);
   }
 
   /**
@@ -146,13 +132,13 @@ public final class VariantTypeVisuals {
 
   /**
    * Close-zoom fill: DNA ALT base color for point alleles with a nucleotide ALT;
-   * otherwise the usual type color. SV / LOH / symbolic alleles stay type-colored.
+   * otherwise the usual type color. SV / symbolic alleles stay type-colored.
    */
   public static Color allelePaintColor(VariantNode node) {
     if (node == null) {
       return color(null);
     }
-    if (isStructural(node.type) || isLohRegion(node.type) || isCnv(node.type)) {
+    if (isStructural(node.type) || isCnv(node.type)) {
       return color(node.type);
     }
     char base = firstDnaAltBase(node.alt);
@@ -172,7 +158,7 @@ public final class VariantTypeVisuals {
    * {@code null} when there is nothing useful to draw (SV spans, blank ALT).
    */
   public static String allelePaintLabel(VariantNode node) {
-    if (node == null || isStructural(node.type) || isLohRegion(node.type) || isCnv(node.type)) {
+    if (node == null || isStructural(node.type) || isCnv(node.type)) {
       return null;
     }
     if (node.type == VcfVariantType.INSERTION) {
@@ -187,16 +173,6 @@ public final class VariantTypeVisuals {
       return null;
     }
     return String.valueOf(base);
-  }
-
-  /** Synthetic LOH AA/BB region calls (not loaded from VCF). */
-  public static boolean isLohRegion(VcfVariantType type) {
-    return type == VcfVariantType.LOH_AA || type == VcfVariantType.LOH_BB;
-  }
-
-  /** Both synthetic LOH region types (legend / session seeding). */
-  public static EnumSet<VcfVariantType> lohRegionTypes() {
-    return EnumSet.of(VcfVariantType.LOH_AA, VcfVariantType.LOH_BB);
   }
 
   /**
@@ -263,13 +239,13 @@ public final class VariantTypeVisuals {
         || isCnv(type);
   }
 
-  /** Classic SV or synthetic LOH span (uses {@link VariantNode#svEnd}). */
+  /** Classic SV span (uses {@link VariantNode#svEnd}). */
   public static boolean isSpanningCall(VcfVariantType type) {
-    return isStructural(type) || isLohRegion(type);
+    return isStructural(type);
   }
 
   public static boolean isPoint(VcfVariantType type) {
-    return type != null && !isStructural(type) && !isLohRegion(type);
+    return type != null && !isStructural(type);
   }
 
   public static boolean hasClass(Collection<VcfVariantType> types, VariantClass variantClass) {
@@ -284,16 +260,13 @@ public final class VariantTypeVisuals {
     return false;
   }
 
-  /** Span length in bp for structural / LOH nodes; {@code -1} when unknown / not a span. */
+  /** Span length in bp for structural nodes; {@code -1} when unknown / not a span. */
   public static long svSpanLengthBp(VariantNode node) {
     if (node == null || !isSpanningCall(node.type)) {
       return -1;
     }
     if (node.svEnd > node.position) {
       return node.svEnd - node.position;
-    }
-    if (isLohRegion(node.type) && node.svEnd == node.position) {
-      return 1;
     }
     return -1;
   }

@@ -5,16 +5,16 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Wall-clock stage timings + counters for LOH / comparison rebuilds.
- * Prints one {@code [LOH]} line per chromosome to stderr when enabled.
+ * Wall-clock stage timings + counters for allele-CN / comparison rebuilds.
+ * Prints one {@code [AlleleCN]} line per chromosome to stderr when enabled.
  *
- * <p>Enabled when the filter is in LOH mode, or when
- * {@code -Dbaseplayer.loh.timing=true} is set. Disable with
- * {@code -Dbaseplayer.loh.timing=false}.
+ * <p>Enabled when the filter is in allele-CN mode, or when
+ * {@code -Dbaseplayer.allelecn.timing=true} is set. Disable with
+ * {@code -Dbaseplayer.allelecn.timing=false}.
  */
-public final class LohTiming {
+public final class AlleleCnTiming {
 
-  private static final String PROP = "baseplayer.loh.timing";
+  private static final String PROP = "baseplayer.allelecn.timing";
 
   private final String chrom;
   private final Map<String, Long> stageNanos = new LinkedHashMap<>();
@@ -23,16 +23,16 @@ public final class LohTiming {
   private long activeStartNanos;
   private final long sessionStartNanos = System.nanoTime();
 
-  private LohTiming(String chrom) {
+  private AlleleCnTiming(String chrom) {
     this.chrom = chrom == null || chrom.isBlank() ? "?" : chrom;
   }
 
-  /** Create a timing recorder when LOH timing should run; otherwise {@code null}. */
-  public static LohTiming startIfEnabled(String chromosome, VariantFilter filter) {
+  /** Create a timing recorder when allele-CN timing should run; otherwise {@code null}. */
+  public static AlleleCnTiming startIfEnabled(String chromosome, VariantFilter filter) {
     if (!isEnabled(filter)) {
       return null;
     }
-    return new LohTiming(chromosome);
+    return new AlleleCnTiming(chromosome);
   }
 
   public static boolean isEnabled(VariantFilter filter) {
@@ -40,7 +40,7 @@ public final class LohTiming {
     if (prop != null) {
       return !"false".equalsIgnoreCase(prop.trim()) && !"0".equals(prop.trim());
     }
-    return filter != null && filter.isLohMode();
+    return filter != null && filter.isAlleleCnMode();
   }
 
   public void begin(String stage) {
@@ -68,7 +68,7 @@ public final class LohTiming {
     endActive();
     long totalMs = (System.nanoTime() - sessionStartNanos) / 1_000_000L;
     StringBuilder sb = new StringBuilder(160);
-    sb.append("[LOH] ").append(chrom);
+    sb.append("[AlleleCN] ").append(chrom);
     appendCount(sb, "nodes");
     appendCount(sb, "aaAdded");
     appendCount(sb, "informative");

@@ -64,21 +64,24 @@ public final class CanvasColorLegend {
    * {@code startX}/{@code startY}, wrapping when an item would exceed
    * {@code maxRight}. Stops when the next row would exceed {@code maxBottom}.
    * Clears and rebuilds hit boxes for this draw.
+   *
+   * @return Y just below the last drawn row (same as {@code startY} if nothing drawn)
    */
-  public void draw(
+  public double draw(
       GraphicsContext gc,
       List<Item> items,
       double startX,
       double startY,
       double maxRight,
       double maxBottom) {
-    draw(gc, items, startX, startY, maxRight, maxBottom, "All");
+    return draw(gc, items, startX, startY, maxRight, maxBottom, "All");
   }
 
   /**
    * @param allLabel leading select-all checkbox text ({@code "All"} or e.g. {@code "All types"})
+   * @return Y just below the last drawn row
    */
-  public void draw(
+  public double draw(
       GraphicsContext gc,
       List<Item> items,
       double startX,
@@ -86,9 +89,31 @@ public final class CanvasColorLegend {
       double maxRight,
       double maxBottom,
       String allLabel) {
-    clear();
+    return draw(gc, items, startX, startY, maxRight, maxBottom, allLabel, SELECT_ALL, true);
+  }
+
+  /**
+   * Draw one legend section. When {@code clearHits} is false, hit boxes append
+   * (for stacked multi-filetype legends). Pass a distinct {@code selectAllId}
+   * per section so "All" clicks can be routed.
+   *
+   * @return Y just below the last drawn row (same as {@code startY} if nothing drawn)
+   */
+  public double draw(
+      GraphicsContext gc,
+      List<Item> items,
+      double startX,
+      double startY,
+      double maxRight,
+      double maxBottom,
+      String allLabel,
+      Object selectAllId,
+      boolean clearHits) {
+    if (clearHits) {
+      clear();
+    }
     if (gc == null || items == null || items.isEmpty()) {
-      return;
+      return startY;
     }
 
     var chrome = AppTheme.chrome();
@@ -103,6 +128,7 @@ public final class CanvasColorLegend {
     double gap = 10;
     double rowH = 16;
     double wrapX = startX;
+    boolean drewAnything = false;
 
     boolean allEnabled = true;
     int drawnItems = 0;
@@ -116,19 +142,22 @@ public final class CanvasColorLegend {
       }
     }
     if (drawnItems == 0) {
-      return;
+      return startY;
     }
 
     // Leading select/deselect-all checkbox
-    String selectLabel = (allLabel != null && !allLabel.isBlank()) ? allLabel : "All";
-    double allTextW = Math.max(18, selectLabel.length() * 7.2);
-    double allItemW = swatchW + 5 + allTextW;
-    if (legendY + swatchH <= maxBottom && legendX + allItemW <= maxRight) {
-      drawCheckbox(gc, legendX, legendY, swatchW, swatchH, allEnabled, chrome, canvas);
-      gc.setFill(allEnabled ? canvas.axisInk() : chrome.muted());
-      gc.fillText(selectLabel, legendX + swatchW + 4, legendY - 1);
-      hits.add(new Hit(SELECT_ALL, legendX - 2, legendY - 2, allItemW + 4, swatchH + 4));
-      legendX += allItemW + gap;
+    if (selectAllId != null) {
+      String selectLabel = (allLabel != null && !allLabel.isBlank()) ? allLabel : "All";
+      double allTextW = Math.max(18, selectLabel.length() * 7.2);
+      double allItemW = swatchW + 5 + allTextW;
+      if (legendY + swatchH <= maxBottom && legendX + allItemW <= maxRight) {
+        drawCheckbox(gc, legendX, legendY, swatchW, swatchH, allEnabled, chrome, canvas);
+        gc.setFill(allEnabled ? canvas.axisInk() : chrome.muted());
+        gc.fillText(selectLabel, legendX + swatchW + 4, legendY - 1);
+        hits.add(new Hit(selectAllId, legendX - 2, legendY - 2, allItemW + 4, swatchH + 4));
+        legendX += allItemW + gap;
+        drewAnything = true;
+      }
     }
 
     for (Item item : items) {
@@ -163,7 +192,9 @@ public final class CanvasColorLegend {
 
       hits.add(new Hit(item.id(), legendX - 2, legendY - 2, itemW + 4, swatchH + 4));
       legendX += itemW + gap;
+      drewAnything = true;
     }
+    return drewAnything ? legendY + rowH : startY;
   }
 
   private static void drawCheckbox(

@@ -1252,7 +1252,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
       // Legend / meaning.
       gc.setFill(Color.color(axis.getRed(), axis.getGreen(), axis.getBlue(), 0.85));
       String legend = alleleCn
-          ? scaleLabel + "  ·  red = LOH (minor≈0)  ·  blue = gain"
+          ? scaleLabel + "  ·  blue = Gain  ·  amber = Loss  ·  red = LOH  ·  green = diploid"
           : (hasValue ? scaleLabel + "  ·  blue = low  ·  red = high" : scaleLabel);
       String name = sample != null ? sample.getName() : null;
       if (name != null && !name.isBlank() && name.length() < 40) {
@@ -1274,6 +1274,23 @@ public class TrackBodyCanvas extends GenomicCanvas {
     Color prevStroke = null;
 
     for (org.baseplayer.io.table.MappedTableRow row : rows) {
+      // Sample Comparison / event-type gate: hide filtered Gain/Loss/LOH (null), never
+      // recolor them as diploid green. True NONE still paints.
+      if (alleleCn && row.hasAlleleCn()) {
+        org.baseplayer.analysis.allelecn.AlleleCnEvent paintEvent =
+            org.baseplayer.analysis.AnalysisSession.get().alleleCnEventForPaint(
+                row.chromosome(),
+                row.start1Based(),
+                row.end1Based(),
+                row.minorCn(),
+                row.majorCn());
+        if (paintEvent == null) {
+          prevEndX = null;
+          prevValueY = null;
+          prevStroke = null;
+          continue;
+        }
+      }
       double value = mappedTableDisplayValue(row, alleleCn, hasValue);
       if (!Double.isFinite(value) && !alleleCn && !hasValue) {
         value = midDisplay;
@@ -1416,21 +1433,19 @@ public class TrackBodyCanvas extends GenomicCanvas {
       boolean alleleCn,
       boolean hasValue) {
     if (alleleCn && row.hasAlleleCn()) {
-      double minor = row.minorCn();
-      double major = row.majorCn();
-      if (minor <= 0.05 && major <= 0.05) {
-        return Color.rgb(35, 35, 35);
+      org.baseplayer.analysis.allelecn.AlleleCnEvent event =
+          org.baseplayer.analysis.AnalysisSession.get().alleleCnEventForPaint(
+              row.chromosome(),
+              row.start1Based(),
+              row.end1Based(),
+              row.minorCn(),
+              row.majorCn());
+      // null = gated out (caller should skip); treat as diploid if reached.
+      if (event == null || event == org.baseplayer.analysis.allelecn.AlleleCnEvent.NONE) {
+        return Color.rgb(70, 150, 80); // true diploid
       }
-      if (minor <= 0.05 && major > 0.05) {
-        return Color.rgb(210, 55, 55); // LOH
-      }
-      if (displayValue > midDisplay + 0.25) {
-        return Color.rgb(45, 95, 210); // gain
-      }
-      if (displayValue < midDisplay - 0.25) {
-        return Color.rgb(110, 55, 170); // loss
-      }
-      return Color.rgb(70, 150, 80); // ~diploid
+      int[] rgb = event.rgb();
+      return Color.rgb(rgb[0], rgb[1], rgb[2]);
     }
     if (hasValue) {
       if (displayValue > midDisplay + 1e-6) {

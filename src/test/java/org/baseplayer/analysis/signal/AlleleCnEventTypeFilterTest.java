@@ -108,7 +108,7 @@ class AlleleCnEventTypeFilterTest {
     for (GroupStatResult.Row row : result.rows()) {
       assertEquals("TP53", row.geneName());
       SignalEventDirection dir = SignalEventDirection.fromResultRow(result, row);
-      nByDir.put(dir.name(), row.groups() != null ? row.groups().size() : 0);
+      nByDir.put(dir.name(), SignalAnnotator.annotationEventCount(row));
     }
     assertEquals(2, nByDir.get("LOH").intValue());
     assertEquals(1, nByDir.get("LOSS").intValue());
@@ -122,9 +122,9 @@ class AlleleCnEventTypeFilterTest {
     GroupStatResult all = SignalAnnotator.annotateBundle(
         AnalysisMode.SIGNAL, bundle, List.of(track), "test");
 
-    GroupStatResult lohOnly = SignalEventDirection.filterResult(
+    GroupStatResult lohEvents = SignalEventDirection.filterResult(
         all, EnumSet.of(SignalEventDirection.LOH));
-    Set<String> lohGenes = lohOnly.rows().stream()
+    Set<String> lohGenes = lohEvents.rows().stream()
         .map(GroupStatResult.Row::geneName)
         .collect(Collectors.toSet());
     assertEquals(Set.of("LOH_GENE", "HEMI_LOH"), lohGenes);
@@ -181,7 +181,7 @@ class AlleleCnEventTypeFilterTest {
     assertEquals(1, allTypes.rows().size());
     assertEquals("SHARED_LOH", allTypes.rows().get(0).geneName());
 
-    GroupStatResult lohOnly = SignalComparisonFilter.apply(
+    GroupStatResult lohEvents = SignalComparisonFilter.apply(
         annotated,
         settings,
         List.of(a, b),
@@ -191,8 +191,8 @@ class AlleleCnEventTypeFilterTest {
         null,
         null,
         EnumSet.of(SignalEventDirection.LOH));
-    assertEquals(1, lohOnly.rows().size());
-    assertEquals("SHARED_LOH", lohOnly.rows().get(0).geneName());
+    assertEquals(1, lohEvents.rows().size());
+    assertEquals("SHARED_LOH", lohEvents.rows().get(0).geneName());
   }
 
   @Test

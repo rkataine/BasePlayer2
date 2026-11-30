@@ -64,7 +64,7 @@ public class VariantDrawer {
 
     /**
      * When true, point variants are drawn as BAF dots (y = alleleFraction on 0–1),
-     * with a 0.5 midline. SV/CNV/LOH keep their usual glyphs.
+     * with a 0.5 midline. SV/CNV keep their usual glyphs.
      */
     private boolean bafDisplayMode = false;
 
@@ -202,23 +202,6 @@ public class VariantDrawer {
                     canvasWidth, chromPosToScreenPos.apply((double) node.position),
                     visibleTrackIndices, trackIndexToSlot, yPositions, allTracks, sampleHeight,
                     lastDrawnPixelX, bafDrawnPixels);
-            }
-
-            // Synthetic LOH AA/BB regions: arc from first→last marker (not a solid bar).
-            for (VariantNode node : variantList.getLohRegions()) {
-                if (node == null || !VariantTypeVisuals.isLohRegion(node.type)) {
-                    continue;
-                }
-                if (node.svEnd < viewStart || node.position > viewEnd) {
-                    continue;
-                }
-                if (!vcfManager.isCanvasTypeDrawn(node.type, legendTypes)) {
-                    continue;
-                }
-                drawLohRegionForVisibleSamples(
-                    gc, variantList, node, filter, drawClickableRects, chromPosToScreenPos,
-                    canvasWidth, visibleTrackIndices, trackIndexToSlot, yPositions, allTracks,
-                    sampleHeight);
             }
 
             // Point variants and in-window SV starts via nextVisible skip chain.
@@ -448,7 +431,7 @@ public class VariantDrawer {
         // Midline once per slot is expensive in a per-variant loop; stroke a short tick
         // only — full midline is drawn in {@link #drawBafGuidelines}.
         Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 0.95, variant.isHomozygousRef(call));
+        double opacity = callOpacity(call, 0.95);
         if (opacity != 1.0) {
             gc.setGlobalAlpha(opacity);
         }
@@ -487,142 +470,10 @@ public class VariantDrawer {
         gc.setLineDashes();
     }
 
-    /**
-     * Draw LOH region as an arc spanning first→last contributing marker on each
-     * homozygous sample track. Contributing SNP markers still paint via the visible chain.
-     */
-    private void drawLohRegionForVisibleSamples(
-            GraphicsContext gc,
-            VariantList variantList,
-            VariantNode node,
-            VariantFilter filter,
-            boolean recordHit,
-            Function<Double, Double> chromPosToScreenPos,
-            double canvasWidth,
-            int[] visibleTrackIndices,
-            int[] trackIndexToSlot,
-            double[] yPositions,
-            List<SampleTrack> allTracks,
-            double sampleHeight) {
-        int chainGen = variantList.getVisibleChainGeneration();
-        boolean useCache = node.hasDisplayCache(chainGen);
-        double startX = chromPosToScreenPos.apply((double) node.position);
-        double endPos = node.svEnd >= node.position ? node.svEnd : node.position;
-        double endX = chromPosToScreenPos.apply(endPos);
-
-        if (useCache) {
-            for (int slot = 0; slot < visibleTrackIndices.length; slot++) {
-                int trackIndex = visibleTrackIndices[slot];
-                if (trackIndex < 0 || trackIndex >= allTracks.size()) {
-                    continue;
-                }
-                SampleTrack track = allTracks.get(trackIndex);
-                if (track == null) {
-                    continue;
-                }
-                VariantNode.SampleCall call = node.getDisplayCall(track, chainGen);
-                if (call == null || !call.isUiVisible()) {
-                    continue;
-                }
-                drawLohArc(gc, node, call, startX, endX, canvasWidth, yPositions[slot], sampleHeight,
-                    recordHit);
-            }
-            return;
-        }
-
-        VariantNode.SampleCall[] slotCall = new VariantNode.SampleCall[visibleTrackIndices.length];
-        boolean[] slotSolid = new boolean[visibleTrackIndices.length];
-        java.util.Set<Integer> failed = variantList.displayFailedLineages(node, filter);
-        node.forEachSample(candidate -> {
-            if (candidate == null || candidate.getTrack() == null) {
-                return;
-            }
-            int trackIndex = candidate.getTrackIndex();
-            if (trackIndex < 0 || trackIndex >= trackIndexToSlot.length) {
-                return;
-            }
-            int slot = trackIndexToSlot[trackIndex];
-            if (slot < 0 || slotSolid[slot]) {
-                return;
-            }
-            if (!VariantList.isDisplayEligible(node, candidate, filter, failed)) {
-                return;
-            }
-            if (!candidate.isUiOverlay()) {
-                slotCall[slot] = candidate;
-                slotSolid[slot] = true;
-            } else if (slotCall[slot] == null) {
-                slotCall[slot] = candidate;
-            }
-        });
-        for (int slot = 0; slot < slotCall.length; slot++) {
-            VariantNode.SampleCall call = slotCall[slot];
-            if (call == null || !call.isUiVisible()) {
-                continue;
-            }
-            drawLohArc(gc, node, call, startX, endX, canvasWidth, yPositions[slot], sampleHeight,
-                recordHit);
-        }
-    }
-
-    /** Thin arc between first and last LOH marker, with endpoint ticks. */
-    private void drawLohArc(
-            GraphicsContext gc,
-            VariantNode variant,
-            VariantNode.SampleCall call,
-            double startX,
-            double endX,
-            double canvasWidth,
-            double y,
-            double sampleHeight,
-            boolean recordHit) {
-        Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 0.85, false);
-
-        boolean startInView = startX >= 0 && startX <= canvasWidth;
-        boolean endInView = endX >= 0 && endX <= canvasWidth;
-        double x1 = Math.max(0, Math.min(startX, endX));
-        double x2 = Math.min(canvasWidth, Math.max(startX, endX));
-        if (x2 - x1 < 1) {
-            x2 = x1 + 1;
-        }
-
-        double yBase = y + Math.max(1.0, sampleHeight * 0.72);
-        double span = x2 - x1;
-        double archHeight = Math.min(Math.max(3.0, sampleHeight * 0.7), Math.max(5.0, span * 0.15));
-        double ctrlY = Math.max(y + 1.0, yBase - archHeight);
-        double midX = (x1 + x2) * 0.5;
-
-        if (opacity != 1.0) gc.setGlobalAlpha(opacity);
-        gc.setStroke(baseColor);
-        gc.setLineWidth(sampleHeight >= 8 ? 2.0 : 1.4);
-        gc.setLineDashes(0);
-        gc.beginPath();
-        gc.moveTo(x1, yBase);
-        gc.quadraticCurveTo(midX, ctrlY, x2, yBase);
-        gc.stroke();
-
-        // Endpoint ticks mark the first and last contributing markers when in view.
-        gc.setLineWidth(1.8);
-        if (startInView) {
-            gc.strokeLine(startX, y + 1, startX, y + Math.max(2.0, sampleHeight - 1));
-        }
-        if (endInView) {
-            gc.strokeLine(endX, y + 1, endX, y + Math.max(2.0, sampleHeight - 1));
-        }
-        if (opacity != 1.0) gc.setGlobalAlpha(1.0);
-
-        if (recordHit) {
-            double hitTop = Math.min(ctrlY, y);
-            double hitBottom = y + sampleHeight;
-            hitRegions.add(new VariantHit(variant, call, x1, hitTop, x2, hitBottom));
-        }
-    }
-
     private void drawVariantLine(GraphicsContext gc, VariantNode variant, VariantNode.SampleCall call,
                                  double x, double y, double sampleHeight) {
         Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 1.0, variant.isHomozygousRef(call));
+        double opacity = callOpacity(call, 1.0);
 
         gc.setStroke(baseColor);
         gc.setLineWidth(1.0);
@@ -649,7 +500,7 @@ public class VariantDrawer {
                                  Function<Double, Double> chromPosToScreenPos, double canvasWidth,
                                  double startX, double y, double sampleHeight) {
         Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 0.85, variant.isHomozygousRef(call));
+        double opacity = callOpacity(call, 0.85);
 
         double endX = chromPosToScreenPos.apply((double) alleleEndExclusive(variant));
         double x1 = Math.max(0, Math.min(startX, endX));
@@ -692,8 +543,7 @@ public class VariantDrawer {
     }
 
     private boolean isSvWithSpan(VariantNode variant) {
-        if (variant == null || VariantTypeVisuals.isLohRegion(variant.type)) {
-            // LOH regions use {@link #drawLohArc}, not solid SV bars.
+        if (variant == null) {
             return false;
         }
         return variant.svEnd > variant.position
@@ -715,7 +565,7 @@ public class VariantDrawer {
         }
 
         Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 0.7, variant.isHomozygousRef(call));
+        double opacity = callOpacity(call, 0.7);
 
         double endX = chromPosToScreenPos.apply((double) variant.svEnd);
         boolean startInView = startX >= 0 && startX <= canvasWidth;
@@ -760,7 +610,7 @@ public class VariantDrawer {
             double sampleHeight,
             boolean recordHit) {
         Color baseColor = colorForCall(variant, call);
-        double opacity = callOpacity(call, 0.78, variant.isHomozygousRef(call));
+        double opacity = callOpacity(call, 0.78);
 
         double endX = chromPosToScreenPos.apply((double) variant.svEnd);
         double x1 = Math.max(0, Math.min(startX, endX));
@@ -985,14 +835,10 @@ public class VariantDrawer {
         return node.position + 1;
     }
 
-    private static double callOpacity(VariantNode.SampleCall call, double base, boolean lohAa) {
+    private static double callOpacity(VariantNode.SampleCall call, double base) {
         double opacity = base;
-        if (lohAa) {
-            // Keep AA marks distinctly faint vs ALT carriers.
-            opacity *= 0.4;
-        }
         if (call != null) {
-            if (!lohAa && call.gt != null && VariantNode.isHetGt(call.gt)) {
+            if (call.gt != null && VariantNode.isHetGt(call.gt)) {
                 opacity *= 0.75;
             }
             if (call.quality >= 0 && call.quality < MIN_QUALITY_FULL_OPACITY) {
@@ -1010,12 +856,6 @@ public class VariantDrawer {
     }
 
     private Color colorForCall(VariantNode variant, VariantNode.SampleCall call) {
-        if (variant != null && VariantTypeVisuals.isLohRegion(variant.type)) {
-            return VariantTypeVisuals.color(variant.type);
-        }
-        if (variant != null && variant.isHomozygousRef(call)) {
-            return VariantTypeVisuals.lohAaColor();
-        }
         if (variant == null) {
             return VariantTypeVisuals.color(null);
         }

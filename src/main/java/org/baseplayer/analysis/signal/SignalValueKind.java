@@ -7,9 +7,7 @@ public enum SignalValueKind {
   BIGWIG("BigWig"),
   BAM_METHYL("BAM methylation (current view)"),
   /** Opened tables with a Value/Score column. */
-  TABLE_VALUES("Table values"),
-  /** Opened tables with minor+major CN columns → LOH scores. */
-  TABLE_LOH("Table LOH");
+  TABLE_VALUES("Table values");
 
   private final String label;
 

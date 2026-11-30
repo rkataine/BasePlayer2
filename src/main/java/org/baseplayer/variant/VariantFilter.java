@@ -34,7 +34,7 @@ public class VariantFilter {
         /**
          * At least one cohort sample must be homozygous.
          * Alone: homozygous ALT only.
-         * With {@link #HETEROZYGOUS} on another group (LOH mode): AA or BB.
+         * With {@link #HETEROZYGOUS} on another group (allele-CN mode): hom-ref or hom-alt.
          */
         HOMOZYGOUS
     }
@@ -73,11 +73,11 @@ public class VariantFilter {
      */
     private int comparisonWindowBp = 0;
     /**
-     * Explicit LOH region merge gap in bp. When {@code > 0}, used by
-     * {@link #lohRegionGapBp()} instead of {@link #comparisonWindowBp}, so setting a
-     * LOH gap does not turn on comparison-window cluster indexing.
+     * Explicit allele-CN region merge gap in bp. When {@code > 0}, used by
+     * {@link #alleleCnGapBp()} instead of {@link #comparisonWindowBp}, so setting a
+     * the gap does not turn on comparison-window cluster indexing.
      */
-    private int lohRegionGapOverrideBp = 0;
+    private int alleleCnGapOverrideBp = 0;
     /**
      * Roles keyed by fixed {@link SampleTag}. Expanded into per-group cohorts
      * ({@link #groupRoles} / {@link #groupTrackIndices}) at apply / rebuild time
@@ -98,14 +98,13 @@ public class VariantFilter {
     /** Lazy caches invalidated when group comparison inputs change. */
     private boolean lineageCacheValid = false;
     private Map<Integer, List<Map.Entry<Integer, GroupRole>>> cachedRolesByLineage = Map.of();
-    private Set<Integer> cachedLohHomTrackIndices = Set.of();
-    private Set<Integer> cachedLohHetTrackIndices = Set.of();
+    private Set<Integer> cachedAlleleCnHomTrackIndices = Set.of();
+    private Set<Integer> cachedAlleleCnHetTrackIndices = Set.of();
     private Map<Integer, Integer> cachedTrackToLineage = Map.of();
     private Boolean cachedHasActiveGroupComparison;
     private Boolean cachedHasActiveGenotypeComparison;
-    private Boolean cachedIsLohModeLocal;
+    private Boolean cachedIsAlleleCnModeLocal;
 
-    /** Pass-all excludes synthetic LOH AA/BB (built at compare time, not VCF-loaded). */
     private Set<VcfVariantType> allowedTypes = passAllLoadedTypes();
     /**
      * Point-mutation default: gene-relevant effects only. Intronic / intergenic stay
@@ -306,13 +305,13 @@ public class VariantFilter {
         this.comparisonWindowBp = Math.max(0, comparisonWindowBp);
     }
 
-    /** Explicit LOH merge gap; {@code 0} falls back to comparison window / default. */
-    public int getLohRegionGapOverrideBp() {
-        return lohRegionGapOverrideBp;
+    /** Explicit allele-CN merge gap; {@code 0} falls back to comparison window / default. */
+    public int getAlleleCnGapOverrideBp() {
+        return alleleCnGapOverrideBp;
     }
 
-    public void setLohRegionGapOverrideBp(int lohRegionGapOverrideBp) {
-        this.lohRegionGapOverrideBp = Math.max(0, lohRegionGapOverrideBp);
+    public void setAlleleCnGapOverrideBp(int alleleCnGapOverrideBp) {
+        this.alleleCnGapOverrideBp = Math.max(0, alleleCnGapOverrideBp);
     }
 
     public boolean hasComparisonWindow() {
@@ -450,12 +449,12 @@ public class VariantFilter {
     private void invalidateLineageCache() {
         lineageCacheValid = false;
         cachedRolesByLineage = Map.of();
-        cachedLohHomTrackIndices = Set.of();
-        cachedLohHetTrackIndices = Set.of();
+        cachedAlleleCnHomTrackIndices = Set.of();
+        cachedAlleleCnHetTrackIndices = Set.of();
         cachedTrackToLineage = Map.of();
         cachedHasActiveGroupComparison = null;
         cachedHasActiveGenotypeComparison = null;
-        cachedIsLohModeLocal = null;
+        cachedIsAlleleCnModeLocal = null;
     }
 
     private void ensureLineageCache() {
@@ -464,9 +463,9 @@ public class VariantFilter {
         }
         Map<Integer, List<Map.Entry<Integer, GroupRole>>> byLineage = new HashMap<>();
         Map<Integer, Integer> trackToLineage = new HashMap<>();
-        Set<Integer> lohLineages = new HashSet<>();
-        Set<Integer> lohHomTracks = new HashSet<>();
-        Set<Integer> lohHetTracks = new HashSet<>();
+        Set<Integer> alleleCnLineages = new HashSet<>();
+        Set<Integer> alleleCnHomTracks = new HashSet<>();
+        Set<Integer> alleleCnHetTracks = new HashSet<>();
         boolean anyActive = false;
         boolean anyGenotype = false;
 
@@ -493,9 +492,9 @@ public class VariantFilter {
 
         for (Map.Entry<Integer, List<Map.Entry<Integer, GroupRole>>> lineageEntry
             : byLineage.entrySet()) {
-            if (isLohModeForRoles(lineageEntry.getValue())) {
+            if (isAlleleCnModeForRoles(lineageEntry.getValue())) {
                 int lineageId = lineageEntry.getKey();
-                lohLineages.add(lineageId);
+                alleleCnLineages.add(lineageId);
                 for (Map.Entry<Integer, GroupRole> entry : lineageEntry.getValue()) {
                     GroupRole role = entry.getValue();
                     if (role != GroupRole.HOMOZYGOUS && role != GroupRole.HETEROZYGOUS) {
@@ -506,9 +505,9 @@ public class VariantFilter {
                         continue;
                     }
                     if (role == GroupRole.HOMOZYGOUS) {
-                        lohHomTracks.addAll(tracks);
+                        alleleCnHomTracks.addAll(tracks);
                     } else {
-                        lohHetTracks.addAll(tracks);
+                        alleleCnHetTracks.addAll(tracks);
                     }
                 }
             }
@@ -516,11 +515,11 @@ public class VariantFilter {
 
         cachedRolesByLineage = byLineage;
         cachedTrackToLineage = trackToLineage;
-        cachedLohHomTrackIndices = lohHomTracks;
-        cachedLohHetTrackIndices = lohHetTracks;
+        cachedAlleleCnHomTrackIndices = alleleCnHomTracks;
+        cachedAlleleCnHetTrackIndices = alleleCnHetTracks;
         cachedHasActiveGroupComparison = anyActive;
         cachedHasActiveGenotypeComparison = anyGenotype;
-        cachedIsLohModeLocal = !lohLineages.isEmpty();
+        cachedIsAlleleCnModeLocal = !alleleCnLineages.isEmpty();
         lineageCacheValid = true;
     }
 
@@ -535,7 +534,7 @@ public class VariantFilter {
 
     /** True when any group requires a genotype (het / hom), not just presence. */
     public boolean hasActiveGenotypeGroupComparison() {
-        // Merged filters keep roles on point/SV slices — check those like isLohMode().
+        // Merged filters keep roles on point/SV slices — check those like isAlleleCnMode().
         if (hasClassSlices()) {
             return (pointSlice != null && pointSlice.hasActiveGenotypeGroupComparison())
                 || (svSlice != null && svSlice.hasActiveGenotypeGroupComparison());
@@ -545,57 +544,26 @@ public class VariantFilter {
     }
 
     /**
-     * Roles configured for on-demand Calculate LOH (Parental/Marker HET + Child HOM).
+     * Roles configured for on-demand allele-CN calling from the Inheritance tab (Parental/Marker HET + Child HOM).
      * Does <em>not</em> change normal filter semantics — only enables Calculate and
-     * gap settings. Region calling lives in {@link LohRegionBuilder}.
+     * gap settings. Region calling lives in {@link AlleleCnRegionBuilder}.
      */
-    public boolean isLohMode() {
+    public boolean isAlleleCnMode() {
         if (hasClassSlices()) {
-            return (pointSlice != null && pointSlice.isLohModeLocal())
-                || (svSlice != null && svSlice.isLohModeLocal());
+            return (pointSlice != null && pointSlice.isAlleleCnModeLocal())
+                || (svSlice != null && svSlice.isAlleleCnModeLocal());
         }
-        return isLohModeLocal();
+        return isAlleleCnModeLocal();
     }
 
-    private boolean isLohModeLocal() {
+    private boolean isAlleleCnModeLocal() {
         ensureLineageCache();
-        return Boolean.TRUE.equals(cachedIsLohModeLocal);
-    }
-
-    /**
-     * Legacy no-op. Missing child genotypes are implied AA only inside
-     * {@link LohRegionBuilder} when Calculate LOH runs — never on marker nodes
-     * during normal filtering.
-     *
-     * @return always {@code 0}
-     */
-    public int addMissingLohAaCalls(VariantNode node) {
-        return 0;
-    }
-
-    /**
-     * Implied AA ({@code 0/0}) for a LOH region sample when Calculate finds a
-     * missing child genotype at a parental-het site. Not used in normal filtering.
-     */
-    public static VariantNode.SampleCall impliedLohAaCall(int trackIndex) {
-        return new VariantNode.SampleCall(trackIndex, "0/0", -1, -1, 0.0);
-    }
-
-    /**
-     * Implied AA using the site REF when available ({@code A/A}), else {@code 0/0}.
-     */
-    public static VariantNode.SampleCall impliedLohAaCall(VariantNode node, int trackIndex) {
-        if (node != null && node.ref != null && !node.ref.isBlank()) {
-            String gt = node.ref + "/" + node.ref;
-            return new VariantNode.SampleCall(trackIndex, gt, -1, -1, 0.0);
-        }
-        return impliedLohAaCall(trackIndex);
+        return Boolean.TRUE.equals(cachedIsAlleleCnModeLocal);
     }
 
     /**
      * Display-eligible calls for tables / export: sample calls that pass
-     * display thresholds + group roles. No implied AA — that exists only on
-     * calculated LOH region nodes. Lineage failures are evaluated once per node.
+     * display thresholds + group roles. Lineage failures are evaluated once per node.
      */
     public List<VariantNode.SampleCall> listDisplayCalls(VariantNode node) {
         List<VariantNode.SampleCall> out = new ArrayList<>();
@@ -613,18 +581,8 @@ public class VariantFilter {
         if (node == null || consumer == null) {
             return 0;
         }
-        if (hasClassSlices() && !VariantTypeVisuals.isLohRegion(node.type)) {
+        if (hasClassSlices()) {
             return classSlice(node.type).forEachDisplayCall(node, consumer);
-        }
-        if (VariantTypeVisuals.isLohRegion(node.type)) {
-            int[] n = { 0 };
-            node.forEachSample(call -> {
-                if (call != null && passesSampleThresholds(node, call)) {
-                    consumer.accept(call);
-                    n[0]++;
-                }
-            });
-            return n[0];
         }
         Set<Integer> failed = hasActiveGroupComparison()
             ? failedLineagesForNode(node)
@@ -734,7 +692,7 @@ public class VariantFilter {
      * same class already drive the filter.
      */
     public void admitType(VcfVariantType type) {
-        if (type == null || VariantTypeVisuals.isLohRegion(type)) {
+        if (type == null) {
             return;
         }
         if (hasClassSlices()) {
@@ -1047,7 +1005,7 @@ public class VariantFilter {
         copy.presentMatchMode = this.presentMatchMode;
         copy.geneLevel = this.geneLevel;
         copy.comparisonWindowBp = this.comparisonWindowBp;
-        copy.lohRegionGapOverrideBp = this.lohRegionGapOverrideBp;
+        copy.alleleCnGapOverrideBp = this.alleleCnGapOverrideBp;
         copy.tagRoles = this.tagRoles.isEmpty()
             ? new EnumMap<>(SampleTag.class)
             : new EnumMap<>(this.tagRoles);
@@ -1168,7 +1126,7 @@ public class VariantFilter {
             + "|maxShare=" + maxSharedSamples
             + "|geneLevel=" + geneLevel
             + "|cmpWindow=" + comparisonWindowBp
-            + "|lohGap=" + lohRegionGapOverrideBp
+            + "|alleleCnGap=" + alleleCnGapOverrideBp
             + "|presentMode=" + presentMatchMode
             + "|groupRoles=" + sortedGroupRolesKey()
             + "|groupTracks=" + sortedGroupTracksKey()
@@ -1227,7 +1185,7 @@ public class VariantFilter {
             + "|maxShare=" + slice.maxSharedSamples
             + "|geneLevel=" + slice.geneLevel
             + "|cmpWindow=" + slice.comparisonWindowBp
-            + "|lohGap=" + slice.lohRegionGapOverrideBp
+            + "|alleleCnGap=" + slice.alleleCnGapOverrideBp
             + "|presentMode=" + slice.presentMatchMode
             + "|groupRoles=" + slice.sortedGroupRolesKey()
             + "|groupTracks=" + slice.sortedGroupTracksKey();
@@ -1390,14 +1348,14 @@ public class VariantFilter {
      * Compare presence / zygosity across named groups using quality/depth/AF thresholds.
      * Roles are evaluated <b>per lineage</b> (each sample group, or ungrouped tagged
      * tracks). Each lineage's internal comparison is independent: the site is kept if
-     * <b>any</b> involved lineage passes (e.g. LOH in group B still shows when group A
+     * <b>any</b> involved lineage passes (e.g. a het→hom call in group B still shows when group A
      * fails at the same site).
      * When every involved lineage fails, the site is kept only if an unconstrained sample
      * (ignore / outside those roles) still has a passing alt call.
      * A solitary {@link GroupRole#PRESENT} role does not filter sites; heterozygous /
      * homozygous roles prune sites like other filters (same as AF/GQ).
      * Within a lineage, {@link #presentMatchMode} applies; absent groups are always AND.
-     * {@link GroupRole#HOMOZYGOUS} always means hom-alt (no LOH implied-AA on this path).
+     * {@link GroupRole#HOMOZYGOUS} always means hom-alt (no implied HomRef on this path).
      */
     public boolean passesGroupComparison(VariantNode node) {
         if (node == null) return false;
@@ -1490,7 +1448,7 @@ public class VariantFilter {
             }
 
             anyPresentConfigured = true;
-            // Basic genotype roles only — no LOH implied-AA / HomRef specials here.
+            // Basic genotype roles only — no implied-HomRef specials here.
             boolean matched = switch (role) {
                 case HETEROZYGOUS -> hasPassingZygosityInCohort(node, tracks, Zygosity.HET);
                 case HOMOZYGOUS -> hasPassingZygosityInCohort(node, tracks, Zygosity.HOM_ALT);
@@ -1540,7 +1498,7 @@ public class VariantFilter {
         return hasAbsent || hasGenotype || presentTypeCount >= 2;
     }
 
-    private static boolean isLohModeForRoles(List<Map.Entry<Integer, GroupRole>> roles) {
+    private static boolean isAlleleCnModeForRoles(List<Map.Entry<Integer, GroupRole>> roles) {
         boolean hasHeterozygous = false;
         boolean hasHomozygous = false;
         for (Map.Entry<Integer, GroupRole> entry : roles) {
@@ -1563,7 +1521,7 @@ public class VariantFilter {
         if (!hasActiveGroupComparison()) {
             return true;
         }
-        // Fail closed: set-based path cannot verify het/hom/LOH.
+        // Fail closed: set-based path cannot verify het/hom.
         if (hasActiveGenotypeGroupComparison()) {
             return false;
         }
@@ -1826,19 +1784,14 @@ public class VariantFilter {
 
     /**
      * Thresholds plus group-role genotype/presence constraints for table display.
-     * HomRef marker alleles are never shown in normal browsing; calculated LOH
-     * region nodes carry their own sample calls.
+     * HomRef marker alleles are never shown in normal browsing.
      */
     public boolean passesSampleDisplay(VariantNode node, VariantNode.SampleCall call) {
-        if (node != null && hasClassSlices() && !VariantTypeVisuals.isLohRegion(node.type)) {
+        if (node != null && hasClassSlices()) {
             return classSlice(node.type).passesSampleDisplay(node, call);
         }
         if (!passesSampleThresholds(node, call)) {
             return false;
-        }
-        // Synthetic LOH regions already encode LOH; skip site-level group re-check.
-        if (VariantTypeVisuals.isLohRegion(node.type)) {
-            return true;
         }
         if (node.isHomozygousRef(call)) {
             return false;
@@ -1863,23 +1816,11 @@ public class VariantFilter {
      */
     public IdentityHashMap<SampleTrack, VariantNode.SampleCall> buildDisplayByTrack(
         VariantNode node, Set<Integer> failedLineages) {
-        if (node != null && hasClassSlices() && !VariantTypeVisuals.isLohRegion(node.type)) {
+        if (node != null && hasClassSlices()) {
             return classSlice(node.type).buildDisplayByTrack(node, failedLineages);
         }
         IdentityHashMap<SampleTrack, VariantNode.SampleCall> map = new IdentityHashMap<>();
         if (node == null) {
-            return map;
-        }
-        if (VariantTypeVisuals.isLohRegion(node.type)) {
-            node.forEachSample(call -> {
-                if (call == null || call.getTrack() == null) {
-                    return;
-                }
-                if (!passesSampleThresholds(node, call)) {
-                    return;
-                }
-                map.put(call.getTrack(), call);
-            });
             return map;
         }
         Set<Integer> failed = failedLineages != null
@@ -1969,69 +1910,69 @@ public class VariantFilter {
     }
 
     /**
-     * Track indices in HOMOZYGOUS cohorts of LOH-mode lineages (Child / similar).
-     * Empty when not in LOH mode.
+     * Track indices in HOMOZYGOUS cohorts of allele-CN-mode lineages (Child / similar).
+     * Empty when not in allele-CN mode.
      */
-    public Set<Integer> getLohHomozygousTrackIndices() {
+    public Set<Integer> getAlleleCnHomTrackIndices() {
         if (hasClassSlices()) {
             Set<Integer> out = new HashSet<>();
             if (pointSlice != null) {
-                out.addAll(pointSlice.getLohHomozygousTrackIndices());
+                out.addAll(pointSlice.getAlleleCnHomTrackIndices());
             }
             if (svSlice != null) {
-                out.addAll(svSlice.getLohHomozygousTrackIndices());
+                out.addAll(svSlice.getAlleleCnHomTrackIndices());
             }
             return out;
         }
         ensureLineageCache();
-        return cachedLohHomTrackIndices.isEmpty()
+        return cachedAlleleCnHomTrackIndices.isEmpty()
             ? Set.of()
-            : Set.copyOf(cachedLohHomTrackIndices);
+            : Set.copyOf(cachedAlleleCnHomTrackIndices);
     }
 
     /**
-     * Track indices in HETEROZYGOUS cohorts of LOH-mode lineages (Parental / Marker).
-     * Empty when not in LOH mode. Used as the informative-marker grid for region calling.
+     * Track indices in HETEROZYGOUS cohorts of allele-CN-mode lineages (Parental / Marker).
+     * Empty when not in allele-CN mode. Used as the informative-marker grid for region calling.
      */
-    public Set<Integer> getLohHeterozygousTrackIndices() {
+    public Set<Integer> getAlleleCnHetTrackIndices() {
         if (hasClassSlices()) {
             Set<Integer> out = new HashSet<>();
             if (pointSlice != null) {
-                out.addAll(pointSlice.getLohHeterozygousTrackIndices());
+                out.addAll(pointSlice.getAlleleCnHetTrackIndices());
             }
             if (svSlice != null) {
-                out.addAll(svSlice.getLohHeterozygousTrackIndices());
+                out.addAll(svSlice.getAlleleCnHetTrackIndices());
             }
             return out;
         }
         ensureLineageCache();
-        return cachedLohHetTrackIndices.isEmpty()
+        return cachedAlleleCnHetTrackIndices.isEmpty()
             ? Set.of()
-            : Set.copyOf(cachedLohHetTrackIndices);
+            : Set.copyOf(cachedAlleleCnHetTrackIndices);
     }
 
     /**
-     * Gap used when merging LOH sites into regions: comparison window when set,
-     * otherwise {@link LohRegionBuilder#DEFAULT_GAP_BP}.
+     * Gap used when merging allele-CN sites into regions: comparison window when set,
+     * otherwise {@link AlleleCnRegionBuilder#DEFAULT_GAP_BP}.
      */
-    public int lohRegionGapBp() {
+    public int alleleCnGapBp() {
         if (hasClassSlices()) {
             int gap = 0;
-            if (pointSlice != null && pointSlice.isLohModeLocal()) {
-                gap = pointSlice.lohRegionGapOverrideBp > 0
-                    ? pointSlice.lohRegionGapOverrideBp
+            if (pointSlice != null && pointSlice.isAlleleCnModeLocal()) {
+                gap = pointSlice.alleleCnGapOverrideBp > 0
+                    ? pointSlice.alleleCnGapOverrideBp
                     : pointSlice.comparisonWindowBp;
-            } else if (svSlice != null && svSlice.isLohModeLocal()) {
-                gap = svSlice.lohRegionGapOverrideBp > 0
-                    ? svSlice.lohRegionGapOverrideBp
+            } else if (svSlice != null && svSlice.isAlleleCnModeLocal()) {
+                gap = svSlice.alleleCnGapOverrideBp > 0
+                    ? svSlice.alleleCnGapOverrideBp
                     : svSlice.comparisonWindowBp;
             }
-            return gap > 0 ? gap : LohRegionBuilder.DEFAULT_GAP_BP;
+            return gap > 0 ? gap : AlleleCnRegionBuilder.DEFAULT_GAP_BP;
         }
-        if (lohRegionGapOverrideBp > 0) {
-            return lohRegionGapOverrideBp;
+        if (alleleCnGapOverrideBp > 0) {
+            return alleleCnGapOverrideBp;
         }
-        return comparisonWindowBp > 0 ? comparisonWindowBp : LohRegionBuilder.DEFAULT_GAP_BP;
+        return comparisonWindowBp > 0 ? comparisonWindowBp : AlleleCnRegionBuilder.DEFAULT_GAP_BP;
     }
 
     /**
@@ -2070,17 +2011,8 @@ public class VariantFilter {
      */
     public int countDisplaySamples(VariantNode node) {
         if (node == null) return 0;
-        if (hasClassSlices() && !VariantTypeVisuals.isLohRegion(node.type)) {
+        if (hasClassSlices()) {
             return classSlice(node.type).countDisplaySamples(node);
-        }
-        if (VariantTypeVisuals.isLohRegion(node.type)) {
-            final int[] count = { 0 };
-            node.forEachSample(call -> {
-                if (call != null && passesSampleThresholds(node, call)) {
-                    count[0]++;
-                }
-            });
-            return count[0];
         }
         Set<Integer> failed = hasActiveGroupComparison()
             ? failedLineagesForNode(node)
@@ -2175,10 +2107,8 @@ public class VariantFilter {
         return allowedEffects.equals(defaultAllowedEffects());
     }
 
-    /** All VCF-loaded types (point + SV); excludes synthetic LOH AA/BB. */
+    /** All VCF-loaded types (point + SV). */
     private static EnumSet<VcfVariantType> passAllLoadedTypes() {
-        EnumSet<VcfVariantType> types = EnumSet.allOf(VcfVariantType.class);
-        types.removeAll(VariantTypeVisuals.lohRegionTypes());
-        return types;
+        return EnumSet.allOf(VcfVariantType.class);
     }
 }

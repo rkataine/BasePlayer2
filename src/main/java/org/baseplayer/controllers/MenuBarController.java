@@ -188,6 +188,9 @@ public class MenuBarController {
    * Linux/GTK: top-level MenuBar only opens when {@link MainApp#stage} is the
    * focused Stage. With Analysis (or another peer Stage) focused, File/Tools
    * clicks look live but do nothing — activate MainApp and open the hit menu.
+   *
+   * <p>Scoped to the MenuBar only. A scene-wide {@code toFront} reclaim races
+   * iconify and peer Stage raise on Linux/GTK.
    */
   private void installMenuBarStageActivation() {
     if (menuBar == null) {
@@ -226,36 +229,7 @@ public class MenuBarController {
       });
       event.consume();
     });
-
-    // Any MainApp chrome click should reclaim focus from peer Stages.
-    menuBar.sceneProperty().addListener((obs, oldScene, newScene) -> {
-      if (oldScene != null) {
-        oldScene.removeEventFilter(MouseEvent.MOUSE_PRESSED, mainStageActivateFilter);
-      }
-      if (newScene != null) {
-        newScene.addEventFilter(MouseEvent.MOUSE_PRESSED, mainStageActivateFilter);
-      }
-    });
-    if (menuBar.getScene() != null) {
-      menuBar.getScene().addEventFilter(MouseEvent.MOUSE_PRESSED, mainStageActivateFilter);
-    }
   }
-
-  private final EventHandler<MouseEvent> mainStageActivateFilter = event -> {
-    if (event.getButton() != MouseButton.PRIMARY) {
-      return;
-    }
-    // MenuBar has its own handler (may consume); skip duplicate work there.
-    if (isEventInsideNode(event.getTarget(), menuBar)) {
-      return;
-    }
-    Stage main = MainApp.stage;
-    if (main == null || !main.isShowing() || main.isFocused()) {
-      return;
-    }
-    main.toFront();
-    main.requestFocus();
-  };
 
   private Menu findTopLevelMenuFromTarget(Object target) {
     if (menuBar == null || !(target instanceof Node node)) {

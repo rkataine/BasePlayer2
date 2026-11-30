@@ -17,10 +17,11 @@ import org.baseplayer.analysis.AllChromAction;
 import org.baseplayer.analysis.AnalysisMode;
 import org.baseplayer.analysis.AnalysisRunner;
 import org.baseplayer.analysis.AnalysisSession;
-import org.baseplayer.analysis.export.AnalysisExportDialog;
-import org.baseplayer.analysis.export.AnalysisExportKind;
-import org.baseplayer.analysis.export.AnalysisExportService;
+import org.baseplayer.analysis.groupstat.GroupStatExcelExport;
 import org.baseplayer.components.AppDialog;
+import org.baseplayer.io.VariantTableExcelWriter;
+import org.baseplayer.io.VariantTableExcelWriter.SheetSource;
+import org.baseplayer.services.LoadingManager;
 import org.baseplayer.analysis.signal.BigWigCompanionRule;
 import org.baseplayer.analysis.ComparisonContext;
 import org.baseplayer.analysis.ComparisonUnit;
@@ -48,7 +49,6 @@ import org.baseplayer.analysis.ThresholdFilter;
 import org.baseplayer.analysis.grid.ValueGrid;
 import org.baseplayer.analysis.ValueAggregation;
 import org.baseplayer.io.table.SharedMatrixLoci;
-import org.baseplayer.analysis.source.AlleleCnLohValueSource;
 import org.baseplayer.analysis.source.BamMethylSource;
 import org.baseplayer.analysis.source.BedScoreSource;
 import org.baseplayer.analysis.source.BigWigValueSource;
@@ -56,6 +56,8 @@ import org.baseplayer.analysis.source.MappedTableValueSource;
 import org.baseplayer.analysis.source.MultiChannelMappedTableSource;
 import org.baseplayer.analysis.source.ValueSource;
 import org.baseplayer.components.ColoredToggle;
+import org.baseplayer.components.HelpInfoButton;
+import org.baseplayer.components.InfoModal;
 import org.baseplayer.io.UserPreferences;
 import org.baseplayer.io.table.MappedTableColumnMapping;
 import org.baseplayer.io.table.MappedTableData;
@@ -92,7 +94,6 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
-import javafx.stage.DirectoryChooser;
 import javafx.stage.FileChooser;
 import javafx.stage.Window;
 import javafx.util.Duration;
@@ -126,6 +127,8 @@ public final class SignalAnalysisWorkspace {
   private final Button runButton = new Button("Run");
   private final Button annotateAllButton = new Button("Annotate All Chromosomes");
   private final Button exportButton = new Button();
+  /** Guards double FileChooser / double write while Excel export is in flight. */
+  private boolean excelExportInFlight;
   private final TextField tableSearchField = new TextField();
   private final ChoiceBox<GroupStatTest> testChoice;
   /** Observed min/max per channel id — seeds spinners without enabling filters. */
@@ -322,6 +325,11 @@ public final class SignalAnalysisWorkspace {
       hydrateTablesFromSession();
       return;
     }
+    // Allele-CN tables are already genome-wide on disk — annotate all chroms (gene overlaps).
+    if (isAlleleCnDataset()) {
+      annotateAllChromosomes();
+      return;
+    }
     annotateCurrentChromosome();
   }
 
@@ -465,9 +473,30 @@ public final class SignalAnalysisWorkspace {
     return area;
   }
 
-  /** Annotate the canvas chromosome only (same contract as Point/SV on open/navigate). */
+  /**
+   * Annotate the canvas chromosome only (same contract as Point/SV on open/navigate).
+   * Allele-CN datasets keep a genome-wide gene list — do not shrink to the viewed chrom.
+   */
   public ThreadRunner.RunnerTask annotateCurrentChromosome() {
+    if (isAlleleCnDataset()) {
+      if (AnalysisSession.get().getAnnotationResult() != null) {
+        return null;
+      }
+      return annotateAllChromosomes();
+    }
     return runAnnotate(GenomicScope.CURRENT_CHROM, null);
+  }
+
+  /** True when the active Signal dataset tracks carry allele-CN tables. */
+  public boolean isAlleleCnDataset() {
+    SignalSourceSpec spec = resolveSpec();
+    SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+    for (SampleTrack track : usableTracks(registry, spec)) {
+      if (org.baseplayer.analysis.source.MultiChannelMappedTableSource.trackHasAlleleCn(track)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Full-genome collect (Point/SV “Annotate All Chromosomes” counterpart). */
@@ -504,7 +533,8 @@ public final class SignalAnalysisWorkspace {
   public ThreadRunner.RunnerTask runAllChromosomes(AllChromAction action, Runnable onComplete) {
     AllChromAction a = action != null ? action : AllChromAction.ANNOTATE;
     return switch (a) {
-      case ANNOTATE -> {
+      // CALCULATE is Point/SV only (Inheritance tab); Signal falls back to annotate.
+      case ANNOTATE, CALCULATE -> {
         annotateStatusLabel.setText("Annotating all chromosomes…");
         yield runAnnotate(GenomicScope.ALL_CHROMS, () -> {
           selectResultsTab(false);
@@ -595,7 +625,11 @@ public final class SignalAnalysisWorkspace {
       refreshSignalChrome();
       updateReadyState();
       filterControls.refreshDirectionLabels();
-      annotateCurrentChromosome();
+      if (isAlleleCnDataset()) {
+        annotateAllChromosomes();
+      } else {
+        annotateCurrentChromosome();
+      }
     });
   }
 
@@ -867,8 +901,46 @@ public final class SignalAnalysisWorkspace {
 
     HBox allRow = new HBox(8, allToggle);
     allRow.setAlignment(Pos.CENTER_LEFT);
-    VBox box = new VBox(6, header, allRow, types);
+
+    ColoredToggle genotypeToggle = new ColoredToggle("Show genotype");
+    genotypeToggle.setSelected(AnalysisSession.get().isShowAlleleCnGenotype());
+    genotypeToggle.selectedProperty().addListener((o, a, on) -> {
+      if (on == null) {
+        return;
+      }
+      AnalysisSession.get().setShowAlleleCnGenotype(on);
+      refreshAnnotationFromSession();
+    });
+    Button genotypeHelp = HelpInfoButton.create(
+        "Representative genotype",
+        "When to show LOH genotype",
+        SignalAnalysisWorkspace::genotypeHelpSections);
+    HBox genotypeRow = new HBox(4, genotypeToggle, genotypeHelp);
+    genotypeRow.setAlignment(Pos.CENTER_LEFT);
+
+    VBox box = new VBox(6, header, allRow, types, genotypeRow);
     return box;
+  }
+
+  private static List<InfoModal.Section> genotypeHelpSections() {
+    return List.of(
+        new InfoModal.Section(
+            "What AA and BB mean",
+            "At parental heterozygous marker sites: if the child does not carry the "
+                + "marker ALT (missing call or HomRef) the site is AA; if the child is "
+                + "homozygous ALT it is BB. Each LOH segment stores one majority AA/BB "
+                + "label. Turning this on shows GT on expanded sample rows and splits "
+                + "Excel into one merged row per genotype (AA / BB / …) with n_signal "
+                + "and semicolon-separated samples."),
+        new InfoModal.Section(
+            "When to use it",
+            "Use this when allele identity is known from variant presence alone — for "
+                + "example a hybrid genome aligned to one parental reference, where ALT "
+                + "calls mark the other allele across the LOH span."),
+        new InfoModal.Section(
+            "When not to rely on it",
+            "It is not a substitute for general haplotype phasing. Leave the option off "
+                + "for ordinary ASCAT-style Gain / Loss / LOH browsing."));
   }
 
   private void updateEventTypeAllToggle(ColoredToggle allToggle) {
@@ -900,6 +972,8 @@ public final class SignalAnalysisWorkspace {
     AnalysisSession.get().refilterSignalAnnotation();
     refreshAnnotationFromSession();
     persistSettings();
+    // Keep-set rebuilt in refilter — redraw sample/master allele-CN paint.
+    org.baseplayer.draw.GenomicCanvas.update.set(!org.baseplayer.draw.GenomicCanvas.update.get());
   }
 
   private Node buildChannelFilterBlock(SignalChannel ch) {
@@ -1047,21 +1121,13 @@ public final class SignalAnalysisWorkspace {
     List<SignalChannel> channels = resolveChannels(tracks);
     SignalValueKind kind = null;
     if (dataset != null) {
-      // Frozen at open so RNA + LOH can coexist without priority fights.
+      // Frozen at open so RNA + allele CN can coexist without priority fights.
       kind = dataset.getKind();
-      if (kind == SignalValueKind.TABLE_LOH) {
-        channels = List.of();
-      }
     } else {
-      // Allele-CN (ASCAT/FACETS Minor+Major): multi-channel TABLE_VALUES so annotation
-      // lists Gain/Loss/LOH with type filters (legacy TABLE_LOH only when channels missing).
-      boolean alleleCnTables = tracks.stream().anyMatch(AlleleCnLohValueSource::trackHasAlleleCn);
-      if (alleleCnTables && SignalChannels.isAlleleCnOnly(channels)) {
+      // Allele-CN (ASCAT/FACETS Minor+Major) is multi-channel TABLE_VALUES: annotation
+      // lists Gain/Loss/LOH with type filters.
+      if (!channels.isEmpty()) {
         kind = SignalValueKind.TABLE_VALUES;
-      } else if (!channels.isEmpty()) {
-        kind = SignalValueKind.TABLE_VALUES;
-      } else if (alleleCnTables) {
-        kind = SignalValueKind.TABLE_LOH;
       } else if (tracks.stream().anyMatch(MappedTableValueSource::trackHasValueTable)) {
         kind = SignalValueKind.TABLE_VALUES;
       } else if (tracks.stream().anyMatch(BedScoreSource::trackHasScoredBed)) {
@@ -1090,8 +1156,6 @@ public final class SignalAnalysisWorkspace {
     spec.setAggregation(ValueAggregation.MEAN);
     spec.setBigWigRule(BigWigCompanionRule.FIRST);
     spec.setWindowBp(SignalSourceSpec.DEFAULT_WINDOW_BP);
-    // LOH-only collect: diploid / non-LOH segments never enter the gene matrix.
-    spec.setLohOnly(kind == SignalValueKind.TABLE_LOH);
     spec.setChannels(mergeChannelThresholds(channels, previous.getChannels()));
     if (previous != null) {
       spec.setAllowedEventDirections(previous.getAllowedEventDirections());
@@ -1143,9 +1207,7 @@ public final class SignalAnalysisWorkspace {
     if (previous != null && previous.getScope() != null) {
       spec.setScope(previous.getScope());
     }
-    // TABLE_LOH must stay channel-less (AlleleCnLohValueSource). Do not re-apply a
-    // stale Minor/Major channel list from a previous multi-channel session.
-    if (!activeChannels.isEmpty() && spec.getValueKind() != SignalValueKind.TABLE_LOH) {
+    if (!activeChannels.isEmpty()) {
       spec.setChannels(activeChannels);
     }
     return spec;
@@ -1308,76 +1370,75 @@ public final class SignalAnalysisWorkspace {
   }
 
   private void setupExportButton() {
-    FontIcon icon = new FontIcon(FontAwesomeSolid.FILE_EXPORT);
+    FontIcon icon = new FontIcon(FontAwesomeSolid.FILE_EXCEL);
     icon.setIconSize(14);
-    icon.setIconColor(Color.web("#5b9bd5"));
+    icon.setIconColor(Color.web("#217346"));
     exportButton.setText("");
     exportButton.setGraphic(icon);
     exportButton.getStyleClass().add("icon-button");
-    exportButton.setTooltip(new Tooltip(
-        "Export signal values and/or comparison results (TSV / Excel)"));
+    exportButton.setTooltip(new Tooltip("Export current analysis to Excel"));
     exportButton.setOnAction(e -> handleExportAnalysis());
     updateExportButtonState();
   }
 
   private void updateExportButtonState() {
-    exportButton.setDisable(!AnalysisExportService.hasAnythingToExport());
+    activateSessionSlice();
+    if (excelExportInFlight) {
+      exportButton.setDisable(true);
+      return;
+    }
+    exportButton.setDisable(!GroupStatExcelExport.hasActiveAnalysisSheets(AnalysisSession.get()));
   }
 
   private void handleExportAnalysis() {
-    activateSessionSlice();
-    Window owner = ownerWindow();
-    EnumSet<AnalysisExportKind> kinds = AnalysisExportDialog.show(owner);
-    if (kinds == null || kinds.isEmpty()) {
+    if (excelExportInFlight) {
       return;
     }
-    EnumSet<AnalysisExportKind> selected = EnumSet.copyOf(kinds);
-    // AppDialog must fully dismiss before a native FileChooser. Raise the same
-    // Stage that will own the chooser (Analysis) — never MainApp, or the save
-    // dialog stacks behind MainApp on Linux/GTK.
+    activateSessionSlice();
+    Window owner = ownerWindow();
+    if (!GroupStatExcelExport.hasActiveAnalysisSheets(AnalysisSession.get())) {
+      AppDialog.info(owner, "Export to Excel", null, "No analysis results available to export.");
+      return;
+    }
+    excelExportInFlight = true;
+    exportButton.setDisable(true);
     org.baseplayer.ui.WindowSuspender.raiseWindow(owner != null ? owner : MainApp.stage);
     Platform.runLater(() -> {
-      Path target = chooseExportTarget(owner, selected);
+      Path target;
+      try {
+        target = chooseExcelExportTarget(owner);
+      } catch (RuntimeException ex) {
+        finishExcelExportUi();
+        throw ex;
+      }
       if (target == null) {
+        finishExcelExportUi();
         return;
       }
       org.baseplayer.ui.WindowSuspender.raiseWindow(owner != null ? owner : MainApp.stage);
-      Platform.runLater(() -> startExportTask(selected, target, owner));
+      Platform.runLater(() -> startExcelExportTask(target, owner));
     });
   }
 
-  private Path chooseExportTarget(Window owner, EnumSet<AnalysisExportKind> kinds) {
-    File lastDir = UserPreferences.getLastDirectory("ANALYSIS_EXPORT");
+  private void finishExcelExportUi() {
+    excelExportInFlight = false;
+    updateExportButtonState();
+  }
+
+  private Path chooseExcelExportTarget(Window owner) {
+    File lastDir = UserPreferences.getLastDirectory("XLSX");
     if (lastDir == null) {
-      lastDir = UserPreferences.getLastDirectory("XLSX");
+      lastDir = UserPreferences.getLastDirectory("ANALYSIS_EXPORT");
     }
     Window chooserOwner = owner != null ? owner : MainApp.stage;
     org.baseplayer.ui.WindowSuspender.raiseWindow(chooserOwner);
     try (org.baseplayer.ui.WindowSuspender _ =
         org.baseplayer.ui.WindowSuspender.suspend(chooserOwner)) {
-      if (kinds.size() > 1) {
-        DirectoryChooser chooser = new DirectoryChooser();
-        chooser.setTitle("Export analysis files to folder");
-        if (lastDir != null) {
-          try {
-            chooser.setInitialDirectory(lastDir);
-          } catch (IllegalArgumentException ignoredDir) {
-            // Directory unavailable.
-          }
-        }
-        File dir = chooser.showDialog(chooserOwner);
-        if (dir == null) {
-          return null;
-        }
-        UserPreferences.setLastDirectory("ANALYSIS_EXPORT", dir);
-        return dir.toPath();
-      }
-      AnalysisExportKind kind = kinds.iterator().next();
       FileChooser chooser = new FileChooser();
-      chooser.setTitle("Export " + kind.label());
+      chooser.setTitle("Export current analysis to Excel");
       chooser.getExtensionFilters().add(
-          new FileChooser.ExtensionFilter(kind.filterDescription(), kind.filterExtension()));
-      chooser.setInitialFileName(kind.defaultFileName());
+          new FileChooser.ExtensionFilter("Excel Workbook", "*.xlsx"));
+      chooser.setInitialFileName("analysis.xlsx");
       if (lastDir != null) {
         try {
           chooser.setInitialDirectory(lastDir);
@@ -1389,32 +1450,56 @@ public final class SignalAnalysisWorkspace {
       if (chosen == null) {
         return null;
       }
-      Path path = AnalysisExportService.ensureExtension(chosen.toPath(), kind);
-      UserPreferences.setLastDirectory("ANALYSIS_EXPORT", path.toFile());
-      return path;
+      File target = chosen.getName().toLowerCase(Locale.ROOT).endsWith(".xlsx")
+          ? chosen
+          : new File(chosen.getParentFile(), chosen.getName() + ".xlsx");
+      UserPreferences.setLastDirectory("XLSX", target);
+      UserPreferences.setLastDirectory("ANALYSIS_EXPORT", target);
+      return target.toPath();
     }
   }
 
-  private void startExportTask(EnumSet<AnalysisExportKind> kinds, Path target, Window owner) {
-    ThreadRunner.get().submit(
-        "Exporting analysis…",
+  private void startExcelExportTask(Path target, Window owner) {
+    final ThreadRunner.RunnerTask[] taskRef = new ThreadRunner.RunnerTask[1];
+    taskRef[0] = ThreadRunner.get().submit(
+        "Exporting to Excel…",
         () -> {
           try {
-            AnalysisExportService.export(kinds, target);
+            List<SheetSource> sheets =
+                GroupStatExcelExport.activeAnalysisSheets(AnalysisSession.get());
+            if (sheets.isEmpty()) {
+              return new IllegalStateException("No analysis results available to export.");
+            }
+            LoadingManager.get().setProgress(5, 100);
+            VariantTableExcelWriter.write(
+                target,
+                sheets,
+                (current, total) -> {
+                  int mapped = 5 + (int) ((current * 90L) / Math.max(1, total));
+                  LoadingManager.get().setProgress(Math.min(95, mapped), 100);
+                });
+            LoadingManager.get().setProgress(100, 100);
             return null;
           } catch (Exception ex) {
             return ex;
           }
         },
         error -> {
-          if (error != null) {
-            AppDialog.info(
-                owner,
-                "Export analysis",
-                "Export failed",
-                error.getMessage() != null ? error.getMessage() : error.toString());
+          try {
+            if (error != null) {
+              AppDialog.info(
+                  owner,
+                  "Export to Excel",
+                  "Export failed",
+                  error.getMessage() != null ? error.getMessage() : error.toString());
+            }
+          } finally {
+            finishExcelExportUi();
           }
         });
+    if (taskRef[0] != null) {
+      taskRef[0].onCancel(() -> Platform.runLater(this::finishExcelExportUi));
+    }
   }
 
   private Window ownerWindow() {
@@ -1739,7 +1824,8 @@ public final class SignalAnalysisWorkspace {
                   summary,
                   strip,
                   raw.signalChannels(),
-                  raw.channelValuesByUnit());
+                  raw.channelValuesByUnit(),
+                  raw.genotypesByUnit());
             },
             (GroupStatResult result) -> finishCompareAllChromsResult(result, thr, onComplete));
         wireCompareAllChromsCancel(task, onComplete);
@@ -2217,7 +2303,6 @@ public final class SignalAnalysisWorkspace {
       case BIGWIG -> new BigWigValueSource();
       case BAM_METHYL -> new BamMethylSource();
       case TABLE_VALUES -> new MappedTableValueSource();
-      case TABLE_LOH -> new AlleleCnLohValueSource();
     };
   }
 
@@ -2280,7 +2365,6 @@ public final class SignalAnalysisWorkspace {
       case BIGWIG -> BigWigValueSource.trackHasMatchingBigWig(track, spec);
       case BAM_METHYL -> BamMethylSource.trackHasMethylBam(track);
       case TABLE_VALUES -> MappedTableValueSource.trackHasValueTable(track);
-      case TABLE_LOH -> AlleleCnLohValueSource.trackHasAlleleCn(track);
     };
   }
 }

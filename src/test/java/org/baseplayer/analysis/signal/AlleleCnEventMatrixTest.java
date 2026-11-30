@@ -90,12 +90,12 @@ class AlleleCnEventMatrixTest {
     bundle.put("minor", "TP53", gain, 1.0);
     bundle.put("major", "TP53", gain, 2.0);
 
-    FeatureValueMatrix lohOnly = AlleleCnEventMatrix.build(
+    FeatureValueMatrix lohEvents = AlleleCnEventMatrix.build(
         bundle, channels, List.of(loh, gain), EnumSet.of(SignalEventDirection.LOH));
-    assertNotNull(lohOnly);
-    assertTrue(lohOnly.unitIds().contains(
+    assertNotNull(lohEvents);
+    assertTrue(lohEvents.unitIds().contains(
         SignalEventDirection.rowUnitId("TP53", SignalEventDirection.LOH)));
-    assertFalse(lohOnly.unitIds().contains(
+    assertFalse(lohEvents.unitIds().contains(
         SignalEventDirection.rowUnitId("TP53", SignalEventDirection.GAIN)));
   }
 

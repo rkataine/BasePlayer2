@@ -331,7 +331,8 @@ public final class MappedTableData {
         null,
         null,
         null,
-        score);
+        score,
+        null);
   }
 
   private static Map<String, List<MappedTableRow>> indexByChrom(List<MappedTableRow> all) {

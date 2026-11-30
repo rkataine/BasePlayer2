@@ -99,7 +99,7 @@ final class AnnotationFeatureTabs {
 
     /**
      * Ensure one Point-results tab + NestedPanel per active BED annotation track,
-     * placed after Intergenic and before LOH. Titles match Excel header disambiguation.
+     * placed after Intergenic. Titles match Excel header disambiguation.
      */
     private void syncAnnotationFeatureTabs() {
         if (n.resultsTabPane() == null) {
@@ -171,7 +171,7 @@ final class AnnotationFeatureTabs {
         return 0;
     }
 
-    /** Insert LOH after Intergenic and any annotation feature tabs. */
+    /** Insert after Intergenic and any annotation feature tabs. */
     int indexAfterAnnotationFeatureTabs() {
         int index = indexAfterIntergenicTab();
         for (AnnotationFeatureTabSlot slot : annotationFeatureTabs.values()) {

@@ -10,7 +10,6 @@ import java.util.Optional;
 
 import org.baseplayer.MainApp;
 import org.baseplayer.analysis.AnalysisSession;
-import org.baseplayer.analysis.source.AlleleCnLohValueSource;
 import org.baseplayer.analysis.source.BamMethylSource;
 import org.baseplayer.analysis.source.BedScoreSource;
 import org.baseplayer.analysis.source.BigWigValueSource;
@@ -165,7 +164,7 @@ public final class SignalDatasetCoordinator {
     for (Map.Entry<SignalValueKind, List<SampleTrack>> entry : byKind.entrySet()) {
       SignalValueKind kind = entry.getKey();
       List<SampleTrack> kindTracks = entry.getValue();
-      if (kind == SignalValueKind.TABLE_VALUES || kind == SignalValueKind.TABLE_LOH) {
+      if (kind == SignalValueKind.TABLE_VALUES) {
         Map<SharedMatrixLoci, List<SampleTrack>> byLoci = new IdentityHashMap<>();
         List<SampleTrack> noLoci = new ArrayList<>();
         for (SampleTrack track : kindTracks) {
@@ -194,8 +193,7 @@ public final class SignalDatasetCoordinator {
         || BamMethylSource.trackHasMethylBam(track)
         || BedScoreSource.firstBed(track) != null
         || MappedTableValueSource.trackHasValueTable(track)
-        || MultiChannelMappedTableSource.trackHasPayload(track)
-        || AlleleCnLohValueSource.trackHasAlleleCn(track);
+        || MultiChannelMappedTableSource.trackHasPayload(track);
   }
 
   private static String fallbackName(SignalValueKind kind) {
@@ -203,7 +201,6 @@ public final class SignalDatasetCoordinator {
       return "Signal";
     }
     return switch (kind) {
-      case TABLE_LOH -> "LOH";
       case BAM_METHYL -> "Methylation";
       case BED_SCORES -> "BED";
       case BED_ANY -> "Features";

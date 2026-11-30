@@ -293,6 +293,12 @@ public final class MappedTableColumnMapping {
         || key.equals("tumor")) {
       return MappedTableColumnRole.SAMPLE;
     }
+    if (key.equals("genotype")
+        || key.equals("gt")
+        || key.equals("zygosity")
+        || key.equals("retainedallele")) {
+      return MappedTableColumnRole.GENOTYPE;
+    }
     if (key.equals("totalcn")
         || key.equals("tcn")
         || key.equals("tcnem")

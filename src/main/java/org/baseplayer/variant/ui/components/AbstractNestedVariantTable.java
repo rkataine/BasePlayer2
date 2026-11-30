@@ -942,7 +942,7 @@ public abstract class AbstractNestedVariantTable {
     private static List<VariantNode.SampleCall> displayCalls(TableRow row, VariantFilter filter) {
         List<VariantNode.SampleCall> calls;
         if (filter != null && row != null && row.node() != null) {
-            // Includes implied LOH AA for homozygous tracks with no stored genotype.
+            // Includes implied HomRef for homozygous tracks with no stored genotype.
             calls = new ArrayList<>(filter.listDisplayCalls(row.node()));
         } else {
             calls = new ArrayList<>();
@@ -2411,13 +2411,6 @@ public abstract class AbstractNestedVariantTable {
 
             String rawGt = call.gt != null && !call.gt.isBlank() ? call.gt : "—";
             String gt = rawGt;
-            // AA/BB labels only on calculated LOH region nodes (not marker browsing).
-            if (row.node() != null && VariantTypeVisuals.isLohRegion(row.node().type)) {
-                String loh = row.node().lohAlleleClass(call);
-                if (loh != null) {
-                    gt = loh;
-                }
-            }
             String af = call.alleleFraction >= 0
                 ? String.format(Locale.ROOT, "%.2f", call.alleleFraction) : "—";
             String gq = call.quality >= 0
@@ -2426,9 +2419,6 @@ public abstract class AbstractNestedVariantTable {
 
             Label name = fixedCol(sampleDisplayName(call), widths.sampleName, "vn-title");
             Label gtLabel = fixedCol(gt, widths.gt, "vn-cell-gt");
-            if (!gt.equals(rawGt)) {
-                Tooltip.install(gtLabel, new Tooltip("LOH " + gt + "  (GT " + rawGt + ")"));
-            }
             Label afLabel = fixedCol(af, widths.af, "vn-cell-af");
             Label gqLabel = fixedCol(gq, widths.gq, "vn-summary");
             Label dpLabel = fixedCol(dp, widths.dp, "vn-summary");

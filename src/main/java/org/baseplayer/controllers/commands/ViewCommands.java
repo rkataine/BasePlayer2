@@ -6,7 +6,6 @@ import org.baseplayer.controllers.MainController;
 import org.baseplayer.controllers.MenuBarController;
 
 import javafx.stage.Stage;
-import javafx.stage.StageStyle;
 import javafx.stage.Window;
 
 /**
@@ -57,35 +56,21 @@ public class ViewCommands {
    * Minimize the application window.
    */
   public static void minimizeWindow() {
-    Window window = MainApp.stage.getScene().getWindow();
-    if (window instanceof Stage stage) {
+    Stage stage = MainApp.stage;
+    if (stage != null && stage.isShowing() && !stage.isIconified()) {
       stage.setIconified(true);
     }
   }
   
   /**
    * Toggle maximize/restore the application window.
+   * Same {@link MainApp#stage} identity — recreating the Stage fires
+   * {@code showingProperty} listeners and hides peer windows (Analysis).
    */
   public static void maximizeWindow() {
-    Window window = MainApp.stage.getScene().getWindow();
-    if (window instanceof Stage stage) {
-      if (stage.isMaximized()) {
-        Stage newStage = new Stage(StageStyle.DECORATED);
-        newStage.setScene(MainApp.stage.getScene());
-        newStage.getIcons().add(MainApp.icon);
-        newStage.setTitle("BasePlayer 2");
-        MainApp.stage.close();
-        MainApp.stage = newStage;
-        MainApp.stage.show();
-        MainApp.stage.setMaximized(false);
-      } else {
-        Stage newStage = new Stage(StageStyle.UNDECORATED);
-        newStage.setScene(MainApp.stage.getScene());
-        MainApp.stage.close();
-        MainApp.stage = newStage;
-        MainApp.stage.show();
-        MainApp.stage.setMaximized(true);
-      }
+    Stage stage = MainApp.stage;
+    if (stage != null && stage.isShowing()) {
+      stage.setMaximized(!stage.isMaximized());
     }
   }
   

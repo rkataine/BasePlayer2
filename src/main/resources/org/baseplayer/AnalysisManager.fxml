@@ -190,26 +190,6 @@
                             </TableView>
                         </StackPane>
                     </Tab>
-                    <!-- LOH regions: sibling of Coding / Intronic / Intergenic -->
-                    <Tab fx:id="lohRegionsTab" text="LOH">
-                        <TabPane fx:id="lohResultsTabPane" tabClosingPolicy="UNAVAILABLE" styleClass="results-tabs">
-                            <Tab fx:id="lohAllTab" text="All">
-                                <StackPane styleClass="table-container">
-                                    <TableView fx:id="lohAllTable" styleClass="variant-table"/>
-                                </StackPane>
-                            </Tab>
-                            <Tab fx:id="lohAaTab" text="LOH AA">
-                                <StackPane styleClass="table-container">
-                                    <TableView fx:id="lohAaTable" styleClass="variant-table"/>
-                                </StackPane>
-                            </Tab>
-                            <Tab fx:id="lohBbTab" text="LOH BB">
-                                <StackPane styleClass="table-container">
-                                    <TableView fx:id="lohBbTable" styleClass="variant-table"/>
-                                </StackPane>
-                            </Tab>
-                        </TabPane>
-                    </Tab>
                 </TabPane>
                 </VBox>
             </SplitPane>
@@ -344,9 +324,6 @@
                             <padding>
                                 <Insets top="4"/>
                             </padding>
-                            <Button fx:id="calculateLohButton" text="Calculate LOH"
-                                    styleClass="secondary-button" disable="true" minWidth="110"
-                                    onAction="#handleCalculateLohRegions"/>
                             <Button text="Apply" styleClass="primary-button" minWidth="64"
                                     onAction="#handleApplyComparison"/>
                         </HBox>
