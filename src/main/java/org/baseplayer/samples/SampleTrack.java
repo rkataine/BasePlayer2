@@ -3,9 +3,12 @@ package org.baseplayer.samples;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.baseplayer.samples.alignment.AlignmentFile;
@@ -31,6 +34,13 @@ public class SampleTrack implements Closeable {
   private String customName;
   private final List<Sample> samples = new ArrayList<>();
   private SignalLayout signalLayout = SignalLayout.OVERLAY;
+  /**
+   * When false, the track is loaded but omitted from drawing/analysis
+   * (independent of sample-group inclusion).
+   */
+  private boolean includedInProject = true;
+  /** Numeric sample annotations (e.g. purity); insertion order preserved. */
+  private final LinkedHashMap<String, Double> metadata = new LinkedHashMap<>();
   /**
    * Index in {@link org.baseplayer.services.SampleRegistry#getSampleTracks()}, or -1.
    * Maintained by the registry for O(1) lookups (avoids {@code indexOf} on hot paths).
@@ -199,6 +209,62 @@ public class SampleTrack implements Closeable {
 
   public void setSignalLayout(SignalLayout layout) {
     this.signalLayout = layout != null ? layout : SignalLayout.OVERLAY;
+  }
+
+  // ── Project inclusion (hide without removing) ──
+
+  /** When false, omitted from drawing/analysis; track stays loaded. */
+  public boolean isIncludedInProject() {
+    return includedInProject;
+  }
+
+  public void setIncludedInProject(boolean included) {
+    this.includedInProject = included;
+  }
+
+  // ── Numeric metadata ──
+
+  /** Unmodifiable view of numeric annotations (field → value). */
+  public Map<String, Double> getMetadata() {
+    return Collections.unmodifiableMap(metadata);
+  }
+
+  public Double getMetadataValue(String field) {
+    if (field == null || field.isBlank()) {
+      return null;
+    }
+    return metadata.get(field.trim());
+  }
+
+  /** Set or clear ({@code null}) a numeric field. Blank field names are ignored. */
+  public void setMetadataValue(String field, Double value) {
+    if (field == null || field.isBlank()) {
+      return;
+    }
+    String key = field.trim();
+    if (value == null) {
+      metadata.remove(key);
+    } else {
+      metadata.put(key, value);
+    }
+  }
+
+  /** Replace all metadata (null clears). */
+  public void setMetadata(Map<String, Double> values) {
+    metadata.clear();
+    if (values == null) {
+      return;
+    }
+    for (Map.Entry<String, Double> entry : values.entrySet()) {
+      if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
+        continue;
+      }
+      metadata.put(entry.getKey().trim(), entry.getValue());
+    }
+  }
+
+  public void clearMetadata() {
+    metadata.clear();
   }
 
   // ── Samples (data files) ──

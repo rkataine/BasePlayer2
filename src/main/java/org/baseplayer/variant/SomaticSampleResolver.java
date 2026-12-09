@@ -122,8 +122,12 @@ public final class SomaticSampleResolver {
     if (samples == null || samples.size() != 2) {
       return null;
     }
-    String pattern = ProjectSessionState.get().getSomaticTumorNamePattern();
-    String fromNames = VariantLoader.guessTumorFromNames(samples.get(0), samples.get(1), pattern);
+    ProjectSessionState session = ProjectSessionState.get();
+    String fromNames = VariantLoader.guessTumorFromNames(
+        samples.get(0),
+        samples.get(1),
+        session.getSomaticTumorNamePattern(),
+        session.getSomaticNormalNamePattern());
     if (fromNames != null) {
       return fromNames;
     }

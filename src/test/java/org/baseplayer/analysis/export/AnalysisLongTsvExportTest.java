@@ -215,7 +215,7 @@ class AnalysisLongTsvExportTest {
     AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
     String text = w.toString();
     assertTrue(text.startsWith(
-        "gene_name\tchrom\tstart\tend\tvalue\tn_signal\tsamples\tdirection\n"));
+        "Gene\tChrom\tStart\tEnd\tValue\tSample count\tSamples\tEvent type\n"));
     assertTrue(text.contains("SHARED\tchr1\t100\t200\t"));
     assertTrue(text.contains("\t2\t"));
     assertTrue(
@@ -253,7 +253,7 @@ class AnalysisLongTsvExportTest {
     StringWriter w = new StringWriter();
     AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
     String text = w.toString();
-    // n_signal must be full deviant count, not 20 (slim) or 21 (cohort+slim).
+    // Sample count must be full deviant count, not 20 (slim) or 21 (cohort+slim).
     assertTrue(text.contains("\t" + n + "\t"), text);
   }
 
@@ -280,7 +280,7 @@ class AnalysisLongTsvExportTest {
     AnalysisLongTsvExport.writeSignalAnnotation(w, AnalysisSession.get());
     String text = w.toString();
     assertTrue(text.startsWith(
-        "gene_name\tchrom\tstart\tend\tMinor\tMajor\tn_signal\tsamples\tdirection\n"));
+        "Gene\tChrom\tStart\tEnd\tMinor\tMajor\tSample count\tSamples\tEvent type\n"));
     assertFalse(text.startsWith("feature\t"));
     assertTrue(text.contains("TP53\t17\t100\t200\t0\t2\t"));
   }

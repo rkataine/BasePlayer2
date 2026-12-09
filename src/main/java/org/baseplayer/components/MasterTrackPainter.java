@@ -731,7 +731,7 @@ public class MasterTrackPainter {
         sampleToTrack.put(sample, track);
         if (table.hasAlleleCn()) {
           AlleleCnMask mask = rasterizeAlleleCnMasks(
-              table, chrom, vStart, vEnd, width, viewStart, viewEnd);
+              track, table, chrom, vStart, vEnd, width, viewStart, viewEnd);
           if (mask != null) {
             alleleMasks.add(new AlleleCnMask(sample, mask.gain(), mask.loss(), mask.loh()));
           }
@@ -967,6 +967,7 @@ public class MasterTrackPainter {
 
   /** Per-pixel gain / loss / LOH masks for one allele-CN table (last segment wins). */
   private static AlleleCnMask rasterizeAlleleCnMasks(
+      SampleTrack track,
       MappedTableData table,
       String chrom,
       long viewStart,
@@ -988,6 +989,7 @@ public class MasterTrackPainter {
         continue;
       }
       AlleleCnEvent event = AnalysisSession.get().alleleCnEventForPaint(
+          track,
           row.chromosome(),
           row.start1Based(),
           row.end1Based(),

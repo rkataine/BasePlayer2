@@ -40,6 +40,20 @@ public final class SamplePatternEngine {
     }
   }
 
+  /**
+   * Average-linkage dendrogram. Leaves are {@code 0..n-1}; merge {@code m} creates
+   * internal node {@code n+m} from {@code left[m]} and {@code right[m]} at {@code height[m]}.
+   */
+  public record Dendrogram(int[] leafOrder, int[] left, int[] right, double[] height) {
+    public int leafCount() {
+      return leafOrder == null ? 0 : leafOrder.length;
+    }
+
+    public boolean isEmpty() {
+      return leafCount() < 2 || left == null || left.length == 0;
+    }
+  }
+
   public record Result(
       List<SampleTrack> tracks,
       int[] clusterOfTrack,
@@ -47,7 +61,7 @@ public final class SamplePatternEngine {
       List<String> selectedFeatures,
       GroupStatResult markers,
       String summary,
-      /** Dendrogram / cohort leaf order: indices into {@link #tracks()}. */
+      /** Dendrogram leaf order: indices into {@link #tracks()}. */
       int[] leafOrder,
       /** Rows = samples (same order as {@link #tracks()}), cols = {@link #selectedFeatures()}. */
       double[][] sampleFeature,
@@ -61,7 +75,11 @@ public final class SamplePatternEngine {
        * Optional mutation-effect layer (same shape as {@link #sampleFeature()}).
        * When present, heatmaps color cells by effect instead of continuous values.
        */
-      VariantEffect[][] cellEffects) {
+      VariantEffect[][] cellEffects,
+      /** Dendrogram leaf order: indices into {@link #selectedFeatures()}. */
+      int[] featureLeafOrder,
+      Dendrogram sampleDendrogram,
+      Dendrogram featureDendrogram) {
     public Result(
         List<SampleTrack> tracks,
         int[] clusterOfTrack,
@@ -83,6 +101,9 @@ public final class SamplePatternEngine {
           sampleFeature,
           zScored,
           List.of(),
+          null,
+          null,
+          null,
           null);
     }
 
@@ -108,6 +129,38 @@ public final class SamplePatternEngine {
           sampleFeature,
           zScored,
           clusterLabels,
+          null,
+          null,
+          null,
+          null);
+    }
+
+    public Result(
+        List<SampleTrack> tracks,
+        int[] clusterOfTrack,
+        int k,
+        List<String> selectedFeatures,
+        GroupStatResult markers,
+        String summary,
+        int[] leafOrder,
+        double[][] sampleFeature,
+        boolean zScored,
+        List<String> clusterLabels,
+        VariantEffect[][] cellEffects) {
+      this(
+          tracks,
+          clusterOfTrack,
+          k,
+          selectedFeatures,
+          markers,
+          summary,
+          leafOrder,
+          sampleFeature,
+          zScored,
+          clusterLabels,
+          cellEffects,
+          null,
+          null,
           null);
     }
 
@@ -131,7 +184,33 @@ public final class SamplePatternEngine {
           sampleFeature,
           zScored,
           clusterLabels,
-          effects);
+          effects,
+          featureLeafOrder,
+          sampleDendrogram,
+          featureDendrogram);
+    }
+
+    /** Copy with dendrogram / feature-order fields filled in. */
+    public Result withDendrograms(
+        int[] leafOrder,
+        int[] featureLeafOrder,
+        Dendrogram sampleDendrogram,
+        Dendrogram featureDendrogram) {
+      return new Result(
+          tracks,
+          clusterOfTrack,
+          k,
+          selectedFeatures,
+          markers,
+          summary,
+          leafOrder,
+          sampleFeature,
+          zScored,
+          clusterLabels,
+          cellEffects,
+          featureLeafOrder,
+          sampleDendrogram,
+          featureDendrogram);
     }
 
     public List<SampleTrack> tracksInCluster(int cluster) {
@@ -152,6 +231,15 @@ public final class SamplePatternEngine {
           && selectedFeatures != null && selectedFeatures.size() >= 2
           && sampleFeature != null && sampleFeature.length == tracks.size()
           && leafOrder != null && leafOrder.length == tracks.size();
+    }
+
+    /** Feature indices in dendrogram order (identity if missing). */
+    public int[] resolvedFeatureLeafOrder() {
+      int n = selectedFeatures != null ? selectedFeatures.size() : 0;
+      if (featureLeafOrder != null && featureLeafOrder.length == n) {
+        return featureLeafOrder;
+      }
+      return identityOrder(n);
     }
 
     /** Display name for a cluster / cohort id. */
@@ -201,16 +289,17 @@ public final class SamplePatternEngine {
     }
 
     double[][] sampleFeature = buildSampleFeatureMatrix(grid, used, features, cfg.zScoreFeatures());
-    double[][] dist = sampleDistanceFromCorrelation(sampleFeature);
-    HierarchicalCut cut = hierarchicalCut(dist, cfg.k());
-    int[] clusters = cut.clusterOf();
+    Dendrogram sampleTree = hierarchicalCluster(sampleDistanceFromCorrelation(sampleFeature));
+    int[] clusters = cutDendrogram(sampleTree, cfg.k());
 
     GroupStatResult markers = clusterMarkers(
         grid, used, clusters, cfg.k(), test, effectMode, valueType);
 
+    // Significance order for ranking / maxRows; dendrogram sets heatmap row order.
     FeatureOrder ordered = orderFeaturesByMarkers(features, sampleFeature, markers);
     features = ordered.features();
     sampleFeature = ordered.matrix();
+    Dendrogram featureTree = hierarchicalCluster(featureDistanceFromCorrelation(sampleFeature));
 
     int[] sizes = new int[cfg.k()];
     for (int c : clusters) {
@@ -238,14 +327,51 @@ public final class SamplePatternEngine {
         List.copyOf(features),
         markers,
         summary,
-        cut.leafOrder(),
+        sampleTree.leafOrder(),
         sampleFeature,
-        cfg.zScoreFeatures());
+        cfg.zScoreFeatures(),
+        List.of(),
+        null,
+        featureTree.leafOrder(),
+        sampleTree,
+        featureTree);
   }
 
   private static Result emptyResult(String summary) {
     return new Result(List.of(), new int[0], 0, List.of(), null, summary,
-        new int[0], new double[0][0], true, List.of(), null);
+        new int[0], new double[0][0], true, List.of(), null, null, null, null);
+  }
+
+  /**
+   * Ensure sample/feature dendrograms exist (e.g. after deserialize). Recomputes from
+   * {@link Result#sampleFeature()} when missing; does not change cluster labels.
+   */
+  public static Result ensureDendrograms(Result result) {
+    if (result == null || !result.hasHeatmapData()) {
+      return result;
+    }
+    boolean sampleOk = result.sampleDendrogram() != null
+        && !result.sampleDendrogram().isEmpty()
+        && result.sampleDendrogram().leafCount() == result.tracks().size();
+    boolean featureOk = result.featureDendrogram() != null
+        && !result.featureDendrogram().isEmpty()
+        && result.featureDendrogram().leafCount() == result.selectedFeatures().size()
+        && result.featureLeafOrder() != null
+        && result.featureLeafOrder().length == result.selectedFeatures().size();
+    if (sampleOk && featureOk) {
+      return result;
+    }
+    Dendrogram sampleTree = sampleOk
+        ? result.sampleDendrogram()
+        : hierarchicalCluster(sampleDistanceFromCorrelation(result.sampleFeature()));
+    Dendrogram featureTree = featureOk
+        ? result.featureDendrogram()
+        : hierarchicalCluster(featureDistanceFromCorrelation(result.sampleFeature()));
+    return result.withDendrograms(
+        sampleTree.leafOrder(),
+        featureTree.leafOrder(),
+        sampleTree,
+        featureTree);
   }
 
   /**
@@ -291,7 +417,8 @@ public final class SamplePatternEngine {
 
   /**
    * Heatmap payload from a Group comparison result: DE features × samples,
-   * columns ordered by comparison cohort, z-scored values.
+   * biclustered (samples and features), z-scored values. Cohort ids stay on
+   * {@code clusterOfTrack} for the annotation bar.
    */
   public static Result fromGroupComparison(
       ValueGrid grid,
@@ -341,11 +468,11 @@ public final class SamplePatternEngine {
     for (int i = 0; i < clusterOf.size(); i++) {
       clusters[i] = clusterOf.get(i);
     }
-    // Stable cohort order: already appended group-by-group.
-    int[] leafOrder = identityOrder(tracks.size());
     double[][] matrix = buildSampleFeatureMatrix(grid, tracks, features, true);
+    Dendrogram sampleTree = hierarchicalCluster(sampleDistanceFromCorrelation(matrix));
+    Dendrogram featureTree = hierarchicalCluster(featureDistanceFromCorrelation(matrix));
     String summary = String.format(Locale.ROOT,
-        "Group comparison heatmap: %d features · %d samples · %d groups",
+        "Group comparison heatmap: %d features · %d samples · %d groups · clustered",
         features.size(),
         tracks.size(),
         groupIds.size());
@@ -360,11 +487,14 @@ public final class SamplePatternEngine {
         List.copyOf(features),
         deResult,
         summary,
-        leafOrder,
+        sampleTree.leafOrder(),
         matrix,
         true,
         List.copyOf(labels),
-        cellEffects);
+        cellEffects,
+        featureTree.leafOrder(),
+        sampleTree,
+        featureTree);
   }
 
   private record FeatureOrder(List<String> features, double[][] matrix) {}
@@ -502,22 +632,50 @@ public final class SamplePatternEngine {
     for (int i = 0; i < n; i++) {
       dist[i][i] = 0;
       for (int j = i + 1; j < n; j++) {
-        double corr = pearson(sampleFeature[i], sampleFeature[j]);
-        if (!Double.isFinite(corr)) {
-          corr = 0;
-        }
-        double d = 1.0 - corr;
-        if (d < 0) {
-          d = 0;
-        }
-        if (d > 2) {
-          d = 2;
-        }
-        dist[i][j] = d;
-        dist[j][i] = d;
+        dist[i][j] = correlationDistance(sampleFeature[i], sampleFeature[j]);
+        dist[j][i] = dist[i][j];
       }
     }
     return dist;
+  }
+
+  /** Feature×feature distance from sample profiles (columns of sample×feature matrix). */
+  public static double[][] featureDistanceFromCorrelation(double[][] sampleFeature) {
+    if (sampleFeature == null || sampleFeature.length == 0) {
+      return new double[0][0];
+    }
+    int nS = sampleFeature.length;
+    int nF = sampleFeature[0].length;
+    double[][] dist = new double[nF][nF];
+    double[][] cols = new double[nF][nS];
+    for (int f = 0; f < nF; f++) {
+      for (int s = 0; s < nS; s++) {
+        cols[f][s] = sampleFeature[s][f];
+      }
+    }
+    for (int i = 0; i < nF; i++) {
+      dist[i][i] = 0;
+      for (int j = i + 1; j < nF; j++) {
+        dist[i][j] = correlationDistance(cols[i], cols[j]);
+        dist[j][i] = dist[i][j];
+      }
+    }
+    return dist;
+  }
+
+  private static double correlationDistance(double[] a, double[] b) {
+    double corr = pearson(a, b);
+    if (!Double.isFinite(corr)) {
+      corr = 0;
+    }
+    double d = 1.0 - corr;
+    if (d < 0) {
+      d = 0;
+    }
+    if (d > 2) {
+      d = 2;
+    }
+    return d;
   }
 
   static double pearson(double[] a, double[] b) {
@@ -551,49 +709,42 @@ public final class SamplePatternEngine {
   }
 
   /**
-   * Average-linkage (UPGMA) hierarchical clustering; cut to exactly {@code k} clusters.
-   * Returns cluster id 0..k-1 per sample and leaf order (concatenated surviving clusters).
+   * Average-linkage (UPGMA) hierarchical clustering to a full dendrogram.
    */
-  static HierarchicalCut hierarchicalCut(double[][] dist, int k) {
-    int n = dist.length;
-    int kk = Math.max(1, Math.min(k, n));
+  public static Dendrogram hierarchicalCluster(double[][] dist) {
+    int n = dist == null ? 0 : dist.length;
     if (n == 0) {
-      return new HierarchicalCut(new int[0], new int[0]);
+      return new Dendrogram(new int[0], new int[0], new int[0], new double[0]);
     }
-    if (kk >= n) {
-      int[] ids = new int[n];
-      for (int i = 0; i < n; i++) {
-        ids[i] = i;
-      }
-      return new HierarchicalCut(ids, identityOrder(n));
+    if (n == 1) {
+      return new Dendrogram(new int[] {0}, new int[0], new int[0], new double[0]);
     }
 
-    List<List<Integer>> members = new ArrayList<>(n);
-    for (int i = 0; i < n; i++) {
-      List<Integer> m = new ArrayList<>(1);
-      m.add(i);
-      members.add(m);
-    }
-    boolean[] alive = new boolean[n];
-    Arrays.fill(alive, true);
-    double[][] d = new double[n][n];
+    int maxNodes = 2 * n - 1;
+    int[] left = new int[n - 1];
+    int[] right = new int[n - 1];
+    double[] height = new double[n - 1];
+    int[] size = new int[maxNodes];
+    Arrays.fill(size, 0, n, 1);
+
+    double[][] d = new double[maxNodes][maxNodes];
     for (int i = 0; i < n; i++) {
       System.arraycopy(dist[i], 0, d[i], 0, n);
     }
 
-    int aliveCount = n;
-    while (aliveCount > kk) {
+    List<Integer> active = new ArrayList<>(n);
+    for (int i = 0; i < n; i++) {
+      active.add(i);
+    }
+
+    for (int m = 0; m < n - 1; m++) {
       double best = Double.POSITIVE_INFINITY;
       int bi = -1;
       int bj = -1;
-      for (int i = 0; i < n; i++) {
-        if (!alive[i]) {
-          continue;
-        }
-        for (int j = i + 1; j < n; j++) {
-          if (!alive[j]) {
-            continue;
-          }
+      for (int a = 0; a < active.size(); a++) {
+        int i = active.get(a);
+        for (int b = a + 1; b < active.size(); b++) {
+          int j = active.get(b);
           double dij = d[i][j];
           if (dij < best) {
             best = dij;
@@ -603,54 +754,103 @@ public final class SamplePatternEngine {
         }
       }
       if (bi < 0) {
-        break;
+        bi = active.get(0);
+        bj = active.size() > 1 ? active.get(1) : active.get(0);
+        best = 0;
       }
-      // Merge bj into bi (average linkage).
-      int nI = members.get(bi).size();
-      int nJ = members.get(bj).size();
-      for (int t = 0; t < n; t++) {
-        if (!alive[t] || t == bi || t == bj) {
+      int newId = n + m;
+      left[m] = bi;
+      right[m] = bj;
+      height[m] = Double.isFinite(best) ? best : 0;
+      size[newId] = size[bi] + size[bj];
+      for (int t : active) {
+        if (t == bi || t == bj) {
           continue;
         }
-        double updated = (nI * d[bi][t] + nJ * d[bj][t]) / (double) (nI + nJ);
-        d[bi][t] = updated;
-        d[t][bi] = updated;
+        double updated = (size[bi] * d[bi][t] + size[bj] * d[bj][t]) / (double) (size[bi] + size[bj]);
+        d[newId][t] = updated;
+        d[t][newId] = updated;
       }
-      members.get(bi).addAll(members.get(bj));
-      members.get(bj).clear();
-      alive[bj] = false;
-      aliveCount--;
+      active.remove((Integer) bj);
+      active.remove((Integer) bi);
+      active.add(newId);
     }
 
-    int[] clusterOf = new int[n];
-    Arrays.fill(clusterOf, -1);
     int[] leafOrder = new int[n];
-    int leafAt = 0;
-    int cid = 0;
-    for (int i = 0; i < n; i++) {
-      if (!alive[i]) {
-        continue;
+    int[] cursor = {0};
+    walkLeaves(2 * n - 2, n, left, right, leafOrder, cursor);
+    return new Dendrogram(leafOrder, left, right, height);
+  }
+
+  private static void walkLeaves(
+      int node, int n, int[] left, int[] right, int[] out, int[] cursor) {
+    if (node < n) {
+      if (cursor[0] < out.length) {
+        out[cursor[0]++] = node;
       }
-      for (int sample : members.get(i)) {
-        clusterOf[sample] = cid;
-        leafOrder[leafAt++] = sample;
+      return;
+    }
+    int m = node - n;
+    if (m < 0 || m >= left.length) {
+      return;
+    }
+    walkLeaves(left[m], n, left, right, out, cursor);
+    walkLeaves(right[m], n, left, right, out, cursor);
+  }
+
+  /**
+   * Cut a dendrogram into {@code k} clusters (ids 0..k-1). Leaf order from the tree
+   * keeps each cut cluster contiguous.
+   */
+  static int[] cutDendrogram(Dendrogram tree, int k) {
+    int n = tree == null ? 0 : tree.leafCount();
+    int kk = Math.max(1, Math.min(k, Math.max(1, n)));
+    if (n == 0) {
+      return new int[0];
+    }
+    if (kk >= n || tree.isEmpty()) {
+      int[] ids = new int[n];
+      for (int i = 0; i < n; i++) {
+        ids[i] = i;
       }
-      cid++;
+      return ids;
     }
-    // Safety: assign any leftovers.
-    for (int i = 0; i < n; i++) {
-      if (clusterOf[i] < 0) {
-        clusterOf[i] = 0;
-        if (leafAt < n) {
-          leafOrder[leafAt++] = i;
-        }
+
+    int mergesKept = n - kk;
+    int[] parent = new int[2 * n - 1];
+    Arrays.fill(parent, -1);
+    for (int m = 0; m < mergesKept; m++) {
+      parent[tree.left()[m]] = n + m;
+      parent[tree.right()[m]] = n + m;
+    }
+
+    int[] rootOfLeaf = new int[n];
+    Map<Integer, Integer> rootToCid = new java.util.HashMap<>();
+    int[] clusterOf = new int[n];
+    int nextCid = 0;
+    for (int leaf : tree.leafOrder()) {
+      int node = leaf;
+      while (parent[node] >= 0) {
+        node = parent[node];
       }
+      rootOfLeaf[leaf] = node;
+      Integer cid = rootToCid.get(node);
+      if (cid == null) {
+        cid = nextCid++;
+        rootToCid.put(node, cid);
+      }
+      clusterOf[leaf] = cid;
     }
-    while (leafAt < n) {
-      leafOrder[leafAt] = leafAt;
-      leafAt++;
-    }
-    return new HierarchicalCut(clusterOf, leafOrder);
+    return clusterOf;
+  }
+
+  /**
+   * Average-linkage hierarchical clustering; cut to exactly {@code k} clusters.
+   * Returns cluster id 0..k-1 per sample and full-dendrogram leaf order.
+   */
+  static HierarchicalCut hierarchicalCut(double[][] dist, int k) {
+    Dendrogram tree = hierarchicalCluster(dist);
+    return new HierarchicalCut(cutDendrogram(tree, k), tree.leafOrder());
   }
 
   /**

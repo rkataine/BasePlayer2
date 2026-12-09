@@ -138,14 +138,14 @@ class GroupStatExcelExportTest {
         GroupStatExcelExport.annotationSheetsBySampleGroup(annotated, new LinkedHashSet<>());
     assertEquals(1, sheets.size());
     List<String> headers = sheets.get(0).headers();
-    assertTrue(headers.contains("genotype"));
-    assertTrue(headers.contains("n_signal"));
-    assertTrue(headers.contains("samples"));
+    assertTrue(headers.contains("Genotype"));
+    assertTrue(headers.contains("Sample count"));
+    assertTrue(headers.contains("Samples"));
 
-    int geneIdx = headers.indexOf("gene_name");
-    int nIdx = headers.indexOf("n_signal");
-    int samplesIdx = headers.indexOf("samples");
-    int gtIdx = headers.indexOf("genotype");
+    int geneIdx = headers.indexOf("Gene");
+    int nIdx = headers.indexOf("Sample count");
+    int samplesIdx = headers.indexOf("Samples");
+    int gtIdx = headers.indexOf("Genotype");
     List<List<String>> tp53 = new ArrayList<>();
     sheets.get(0).writeRows(cells -> {
       if ("TP53".equals(cells.get(geneIdx))) {

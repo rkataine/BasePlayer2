@@ -13,6 +13,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
@@ -181,6 +183,133 @@ public class VcfManager {
         loadedVcfs.add(vcfData);
         initializeUpdateListener();
         return vcfData;
+    }
+
+    /**
+     * Register a path-only VCF (filename track already created). Header bind happens
+     * on first stream via {@link #ensureVcfHeaderBound}.
+     */
+    public synchronized VcfData registerUnboundVcf(File file, VariantLoader placeholderLoader) {
+        if (file == null || placeholderLoader == null) {
+            return null;
+        }
+        String normalizedPath = normalizeVcfPath(file);
+        if (!normalizedPath.isEmpty() && isVcfPathLoadedLocked(normalizedPath)) {
+            return null;
+        }
+        VcfData vcfData = new VcfData(
+            placeholderLoader, file, org.baseplayer.utils.ChromosomeNames.NONE,
+            List.of(), List.of(), List.of());
+        vcfData.headerBound = false;
+        loadedVcfs.add(vcfData);
+        initializeUpdateListener();
+        return vcfData;
+    }
+
+    /**
+     * Open the VCF header once, replace the placeholder loader, and map real sample
+     * columns (splitting multi-sample placeholders into per-column tracks).
+     */
+    public void ensureVcfHeaderBound(
+            VcfData vcfData, SomaticSampleResolver.BatchContext somaticBatch) throws IOException {
+        if (vcfData == null || vcfData.file == null) {
+            return;
+        }
+        synchronized (vcfData) {
+            if (vcfData.headerBound) {
+                return;
+            }
+            Path path = vcfData.file.toPath();
+            try (VcfReader reader = new VcfReader(path)) {
+                if (!reader.hasTbiOrCsiIndex()) {
+                    throw new IOException("Tabix/CSI index (.tbi/.csi) not found for: " + path);
+                }
+                VariantLoader loader = new VariantLoader(reader);
+                SomaticSampleResolver.resolve(
+                    loader,
+                    true,
+                    somaticBatch != null ? somaticBatch : new SomaticSampleResolver.BatchContext());
+
+                SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+                String placeholderName = vcfData.loader != null
+                        && !vcfData.loader.getVcfSampleNames().isEmpty()
+                    ? vcfData.loader.getVcfSampleNames().get(0)
+                    : SampleFileNameVariants.stemOf(vcfData.file);
+                SampleTrack placeholder = registry.findTrackMatchingName(placeholderName);
+
+                List<String> realNames = loader.getVcfSampleNames();
+                boolean siteOnly = reader.isSiteOnlySamples();
+                if (siteOnly || realNames.size() <= 1) {
+                    // Keep one track; bind the real (or synthetic) column onto it.
+                    SampleTrack track = placeholder;
+                    if (track == null) {
+                        String name = realNames.isEmpty() ? placeholderName : realNames.get(0);
+                        track = SampleMapper.findTrack(registry, name, null);
+                    }
+                    if (track == null) {
+                        String name = !realNames.isEmpty() ? realNames.get(0) : placeholderName;
+                        track = new SampleTrack(name);
+                        registry.getSampleTracks().add(track);
+                        registry.getSampleList().add(name);
+                    }
+                    int idx = registry.getTrackIndex(track);
+                    loader.detachFromExistingTracks();
+                    if (!realNames.isEmpty()) {
+                        loader.bindSampleToTrack(realNames.get(0), idx);
+                    } else if (!placeholderName.isBlank()) {
+                        loader.bindSampleToTrack(placeholderName, idx);
+                    }
+                } else {
+                    // Multi-sample: split placeholder into per-eligible-column tracks.
+                    SampleDataManager.fuzzyBindUnmappedSamples(loader);
+                    for (String sampleName : new ArrayList<>(loader.getUnmappedSamples())) {
+                        SampleTrack existing = SampleMapper.findTrack(registry, sampleName, null);
+                        if (existing != null) {
+                            int idx = registry.getTrackIndex(existing);
+                            if (idx >= 0) {
+                                loader.bindSampleToTrack(sampleName, idx);
+                            }
+                            continue;
+                        }
+                        // Prefer renaming placeholder to the first/tumor column.
+                        if (placeholder != null
+                                && placeholder.getSamples().stream().filter(
+                                    s -> s != null && s.getDataType() == Sample.DataType.VCF).count() <= 1
+                                && registry.findTrackMatchingName(sampleName) == null) {
+                            placeholder.setName(sampleName);
+                            placeholder.setCustomName(null);
+                            int pIdx = registry.getTrackIndex(placeholder);
+                            if (pIdx >= 0 && pIdx < registry.getSampleList().size()) {
+                                registry.getSampleList().set(pIdx, sampleName);
+                            }
+                            loader.bindSampleToTrack(sampleName, pIdx);
+                            placeholder = null; // consumed
+                            continue;
+                        }
+                        SampleTrack track = new SampleTrack(sampleName);
+                        registry.getSampleTracks().add(track);
+                        registry.getSampleList().add(sampleName);
+                        loader.bindSampleToTrack(sampleName, registry.getSampleTracks().size() - 1);
+                    }
+                    loader.updateMapping();
+                }
+
+                vcfData.loader = loader;
+                vcfData.chromPrefix = reader.getChromPrefix();
+                vcfData.infoHeaderFields = reader.getInfoHeaderDefs();
+                vcfData.filterHeaderFields = reader.getFilterHeaderDefs();
+                vcfData.formatHeaderFields = reader.getFormatHeaderDefs();
+                vcfData.seedExpectedEffectsFromKind();
+                SampleDataManager.attachVcfSamplesToMappedTracks(loader, path);
+                loader.setVcfReader(reader);
+                try {
+                    prepareMateSupportInline(vcfData);
+                } finally {
+                    loader.setVcfReader(null);
+                }
+                vcfData.headerBound = true;
+            }
+        }
     }
 
     /**
@@ -1268,161 +1397,165 @@ public class VcfManager {
         taskRef[0] = ThreadRunner.get().submit("Annotating all chromosomes…",
             () -> {
                 List<String> warnings = new ArrayList<>();
+                List<VcfData> batchReaders = openAnnotateAllReaders(filesSnapshot, warnings);
+                try {
+                    VariantAnnotator annotator = new VariantAnnotator(
+                        ServiceRegistry.getInstance().getReferenceGenomeService());
 
-                VariantAnnotator annotator = new VariantAnnotator(
-                    ServiceRegistry.getInstance().getReferenceGenomeService());
+                    int completedChromosomes = 0;
+                    int totalRows = 0;
+                    final int[] progressState = { 0, 0 }; // [completedChroms, totalRows]
 
-                int completedChromosomes = 0;
-                int totalRows = 0;
-                final int[] progressState = { 0, 0 }; // [completedChroms, totalRows]
-
-                org.baseplayer.services.LoadingManager.get().setProgress(0, globalSampleTotal);
-                updateAnnotateAllTaskSuffix(taskRef[0],
-                    "0/" + totalChromosomes + " chromosomes, rows: 0");
-                clearAnnotateAllDetail(taskRef[0]);
-
-                for (String chromosome : chromosomes) {
-                    if (Thread.currentThread().isInterrupted()) {
-                        break;
-                    }
-
-                    final int chromBase = completedChromosomes * samplesPerChromosome;
-                    final String chromLabel = chromosome;
-                    final int[] lastNotifiedSample = { -1 };
+                    org.baseplayer.services.LoadingManager.get().setProgress(0, globalSampleTotal);
                     updateAnnotateAllTaskSuffix(taskRef[0],
-                        chromLabel
-                            + " (" + progressState[0] + "/" + totalChromosomes + ")"
-                            + ", rows: " + progressState[1]);
-                    setAnnotateAllDetail(taskRef[0], "Loading / annotating variants…",
-                        0, samplesPerChromosome);
-                    int chromosomeRows = buildChromosomeCacheForAnnotation(
-                        chromosome,
-                        filesSnapshot,
-                        filterSnapshot,
-                        annotator,
-                        warnings,
-                        (samplesDoneInChrom, samplesTotalInChrom) -> {
-                            int clamped = Math.min(samplesPerChromosome,
-                                Math.max(0, samplesDoneInChrom));
-                            // Overall bar stays chromosome/sample advancement.
-                            org.baseplayer.services.LoadingManager.get().setProgress(
-                                chromBase + clamped, globalSampleTotal);
-                            // Throttle message updates so FX isn't flooded.
-                            if (clamped != lastNotifiedSample[0]
-                                && (clamped == 0
-                                    || clamped >= samplesPerChromosome
-                                    || clamped - lastNotifiedSample[0] >= 1)) {
-                                lastNotifiedSample[0] = clamped;
+                        "0/" + totalChromosomes + " chromosomes, rows: 0");
+                    clearAnnotateAllDetail(taskRef[0]);
+
+                    for (String chromosome : chromosomes) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+
+                        final int chromBase = completedChromosomes * samplesPerChromosome;
+                        final String chromLabel = chromosome;
+                        final int[] lastNotifiedSample = { -1 };
+                        updateAnnotateAllTaskSuffix(taskRef[0],
+                            chromLabel
+                                + " (" + progressState[0] + "/" + totalChromosomes + ")"
+                                + ", rows: " + progressState[1]);
+                        setAnnotateAllDetail(taskRef[0], "Loading / annotating variants…",
+                            0, samplesPerChromosome);
+                        int chromosomeRows = buildChromosomeCacheForAnnotation(
+                            chromosome,
+                            filesSnapshot,
+                            filterSnapshot,
+                            annotator,
+                            warnings,
+                            (samplesDoneInChrom, samplesTotalInChrom) -> {
+                                int clamped = Math.min(samplesPerChromosome,
+                                    Math.max(0, samplesDoneInChrom));
+                                // Overall bar stays chromosome/sample advancement.
+                                org.baseplayer.services.LoadingManager.get().setProgress(
+                                    chromBase + clamped, globalSampleTotal);
+                                // Throttle message updates so FX isn't flooded.
+                                if (clamped != lastNotifiedSample[0]
+                                    && (clamped == 0
+                                        || clamped >= samplesPerChromosome
+                                        || clamped - lastNotifiedSample[0] >= 1)) {
+                                    lastNotifiedSample[0] = clamped;
+                                    updateAnnotateAllTaskSuffix(taskRef[0],
+                                        chromLabel
+                                            + " (" + progressState[0] + "/" + totalChromosomes + ")"
+                                            + ", rows: " + progressState[1]);
+                                    setAnnotateAllDetail(taskRef[0],
+                                        "Loading samples " + clamped + "/" + samplesPerChromosome,
+                                        clamped, samplesPerChromosome);
+                                }
+                            });
+
+                        // Per-chrom control AF / ClinVar — detail bar only; overall suffix stays chrom-level.
+                        if (afterChromosomeReady != null && !Thread.currentThread().isInterrupted()) {
+                            VariantList built = findCachedVariantList(chromosome);
+                            if (built != null) {
                                 updateAnnotateAllTaskSuffix(taskRef[0],
                                     chromLabel
-                                        + " (" + progressState[0] + "/" + totalChromosomes + ")"
+                                        + " (" + (progressState[0] + 1) + "/" + totalChromosomes + ")"
                                         + ", rows: " + progressState[1]);
                                 setAnnotateAllDetail(taskRef[0],
-                                    "Loading samples " + clamped + "/" + samplesPerChromosome,
-                                    clamped, samplesPerChromosome);
+                                    "Control / ClinVar annotation…", -1, 0);
+                                try {
+                                    afterChromosomeReady.accept(built);
+                                } catch (Throwable t) {
+                                    warnings.add("Control AF failed for " + chromosome + ": "
+                                        + t.getMessage());
+                                }
+                                clearAnnotateAllDetail(taskRef[0]);
                             }
-                        });
+                        }
 
-                    // Per-chrom control AF / ClinVar — detail bar only; overall suffix stays chrom-level.
-                    if (afterChromosomeReady != null && !Thread.currentThread().isInterrupted()) {
-                        VariantList built = findCachedVariantList(chromosome);
-                        if (built != null) {
-                            updateAnnotateAllTaskSuffix(taskRef[0],
-                                chromLabel
-                                    + " (" + (progressState[0] + 1) + "/" + totalChromosomes + ")"
-                                    + ", rows: " + progressState[1]);
-                            setAnnotateAllDetail(taskRef[0],
-                                "Control / ClinVar annotation…", -1, 0);
-                            try {
-                                afterChromosomeReady.accept(built);
-                            } catch (Throwable t) {
-                                warnings.add("Control AF failed for " + chromosome + ": "
-                                    + t.getMessage());
-                            }
-                            clearAnnotateAllDetail(taskRef[0]);
+                        completedChromosomes++;
+                        totalRows += chromosomeRows;
+                        progressState[0] = completedChromosomes;
+                        progressState[1] = totalRows;
+                        org.baseplayer.services.LoadingManager.get().setProgress(
+                            completedChromosomes * samplesPerChromosome, globalSampleTotal);
+                        updateAnnotateAllTaskSuffix(taskRef[0],
+                            chromosome
+                                + " (" + completedChromosomes + "/" + totalChromosomes + ")"
+                                + ", rows: " + totalRows);
+                        clearAnnotateAllDetail(taskRef[0]);
+
+                        if (onProgress != null) {
+                            int completedSnapshot = completedChromosomes;
+                            int totalRowsSnapshot = totalRows;
+                            String chromosomeSnapshot = chromosome;
+                            Platform.runLater(() -> onProgress.accept(new AllChromosomeProgress(
+                                chromosomeSnapshot,
+                                completedSnapshot,
+                                totalChromosomes,
+                                totalRowsSnapshot,
+                                samplesPerChromosome,
+                                globalSampleTotal)));
                         }
                     }
 
-                    completedChromosomes++;
-                    totalRows += chromosomeRows;
-                    progressState[0] = completedChromosomes;
-                    progressState[1] = totalRows;
-                    org.baseplayer.services.LoadingManager.get().setProgress(
-                        completedChromosomes * samplesPerChromosome, globalSampleTotal);
-                    updateAnnotateAllTaskSuffix(taskRef[0],
-                        chromosome
-                            + " (" + completedChromosomes + "/" + totalChromosomes + ")"
-                            + ", rows: " + totalRows);
-                    clearAnnotateAllDetail(taskRef[0]);
+                    boolean cancelled = Thread.currentThread().isInterrupted();
+                    if (!cancelled) {
+                        // clearAll / reload leaves lastLoadedChromosome null; reattach to an on-screen
+                        // stack chrom (or first rebuilt chrom) so UI can find the active list.
+                        restoreLastLoadedChromosomeAfterAnnotateAll(chromosomes);
 
-                    if (onProgress != null) {
-                        int completedSnapshot = completedChromosomes;
-                        int totalRowsSnapshot = totalRows;
-                        String chromosomeSnapshot = chromosome;
-                        Platform.runLater(() -> onProgress.accept(new AllChromosomeProgress(
-                            chromosomeSnapshot,
-                            completedSnapshot,
-                            totalChromosomes,
-                            totalRowsSnapshot,
-                            samplesPerChromosome,
-                            globalSampleTotal)));
-                    }
-                }
-
-                boolean cancelled = Thread.currentThread().isInterrupted();
-                if (!cancelled) {
-                    // clearAll / reload leaves lastLoadedChromosome null; reattach to an on-screen
-                    // stack chrom (or first rebuilt chrom) so UI can find the active list.
-                    restoreLastLoadedChromosomeAfterAnnotateAll(chromosomes);
-
-                    // Ensure the chromosome currently on screen matches the annotate-all filter.
-                    // Soft filter changes leave loadedFilterKey stale; skip-compatible chroms are fine,
-                    // but the active view must never keep pre-filter rows after annotate-all.
-                    String active = lastLoadedChromosome;
-                    if (active != null && !active.isBlank()) {
-                        VariantList activeList = findCachedVariantList(active);
-                        String requestedKey = filterSnapshot.toLoadIdentityKey();
-                        boolean needsRefresh = activeList == null
-                            || !java.util.Objects.equals(requestedKey, activeList.getLoadedFilterKey())
-                            || !activeList.isAnnotated();
-                        if (needsRefresh) {
-                            buildChromosomeCacheForAnnotation(
-                                active,
-                                filesSnapshot,
-                                filterSnapshot,
-                                annotator,
-                                warnings,
-                                null);
-                            if (afterChromosomeReady != null
-                                    && !Thread.currentThread().isInterrupted()) {
-                                VariantList rebuilt = findCachedVariantList(active);
-                                if (rebuilt != null) {
-                                    try {
-                                        afterChromosomeReady.accept(rebuilt);
-                                    } catch (Throwable t) {
-                                        warnings.add("Control AF failed for " + active + ": "
-                                            + t.getMessage());
+                        // Ensure the chromosome currently on screen matches the annotate-all filter.
+                        // Soft filter changes leave loadedFilterKey stale; skip-compatible chroms are fine,
+                        // but the active view must never keep pre-filter rows after annotate-all.
+                        String active = lastLoadedChromosome;
+                        if (active != null && !active.isBlank()) {
+                            VariantList activeList = findCachedVariantList(active);
+                            String requestedKey = filterSnapshot.toLoadIdentityKey();
+                            boolean needsRefresh = activeList == null
+                                || !java.util.Objects.equals(requestedKey, activeList.getLoadedFilterKey())
+                                || !activeList.isAnnotated();
+                            if (needsRefresh) {
+                                buildChromosomeCacheForAnnotation(
+                                    active,
+                                    filesSnapshot,
+                                    filterSnapshot,
+                                    annotator,
+                                    warnings,
+                                    null);
+                                if (afterChromosomeReady != null
+                                        && !Thread.currentThread().isInterrupted()) {
+                                    VariantList rebuilt = findCachedVariantList(active);
+                                    if (rebuilt != null) {
+                                        try {
+                                            afterChromosomeReady.accept(rebuilt);
+                                        } catch (Throwable t) {
+                                            warnings.add("Control AF failed for " + active + ": "
+                                                + t.getMessage());
+                                        }
                                     }
                                 }
+                            } else {
+                                variantsRevision.incrementAndGet();
                             }
                         } else {
                             variantsRevision.incrementAndGet();
                         }
-                    } else {
-                        variantsRevision.incrementAndGet();
+                        Platform.runLater(() -> {
+                            updateCanvasesWithVariants(null);
+                            calculateDensityOnAllCanvases();
+                            GenomicCanvas.update.set(!GenomicCanvas.update.get());
+                        });
                     }
-                    Platform.runLater(() -> {
-                        updateCanvasesWithVariants(null);
-                        calculateDensityOnAllCanvases();
-                        GenomicCanvas.update.set(!GenomicCanvas.update.get());
-                    });
+                    return new AllChromosomeAnnotationResult(
+                        cancelled,
+                        completedChromosomes,
+                        totalChromosomes,
+                        totalRows,
+                        List.copyOf(warnings));
+                } finally {
+                    closeAnnotateAllReaders(batchReaders);
                 }
-                return new AllChromosomeAnnotationResult(
-                    cancelled,
-                    completedChromosomes,
-                    totalChromosomes,
-                    totalRows,
-                    List.copyOf(warnings));
             },
             result -> {
                 if (onComplete != null) {
@@ -1439,6 +1572,69 @@ public class VcfManager {
                 }
             });
         return taskRef[0];
+    }
+
+    /**
+     * Open one {@link VcfReader} per annotate-all VCF and keep it on {@link VcfData#reader}
+     * for the whole batch so chromosomes reuse header/index handles.
+     */
+    private List<VcfData> openAnnotateAllReaders(List<File> files, List<String> warnings) {
+        List<VcfData> opened = new ArrayList<>();
+        if (files == null || files.isEmpty()) {
+            return opened;
+        }
+        synchronized (this) {
+            for (File file : files) {
+                VcfData match = null;
+                for (VcfData vcfData : loadedVcfs) {
+                    if (vcfData.file != null && vcfData.file.equals(file)) {
+                        match = vcfData;
+                        break;
+                    }
+                }
+                if (match == null || match.file == null) {
+                    continue;
+                }
+                if (match.reader != null) {
+                    opened.add(match);
+                    continue;
+                }
+                try {
+                    match.reader = new VcfReader(match.file.toPath());
+                    opened.add(match);
+                } catch (IOException e) {
+                    if (warnings != null) {
+                        warnings.add("Open failed for " + match.file.getName() + ": " + e.getMessage());
+                    }
+                }
+            }
+        }
+        System.err.printf(
+            "[VcfManager] annotate-all readers open=%d/%d%n",
+            opened.size(),
+            files.size());
+        return opened;
+    }
+
+    private static void closeAnnotateAllReaders(List<VcfData> opened) {
+        if (opened == null || opened.isEmpty()) {
+            return;
+        }
+        for (VcfData vcfData : opened) {
+            if (vcfData == null || vcfData.reader == null) {
+                continue;
+            }
+            try {
+                vcfData.reader.close();
+            } catch (IOException e) {
+                System.err.println("Error closing VCF after annotate-all: " + e.getMessage());
+            } finally {
+                vcfData.reader = null;
+                if (vcfData.loader != null) {
+                    vcfData.loader.setVcfReader(null);
+                }
+            }
+        }
     }
 
     private static void updateAnnotateAllTaskSuffix(ThreadRunner.RunnerTask task, String suffix) {
@@ -1575,6 +1771,7 @@ public class VcfManager {
         }
 
         // Phase 1: same populate path as gene/region load (shared cursor + merge).
+        long phaseStartNs = System.nanoTime();
         try {
             streamVcfsIntoList(
                 chromosome,
@@ -1592,6 +1789,7 @@ public class VcfManager {
             Thread.currentThread().interrupt();
             return 0;
         }
+        long streamNs = System.nanoTime() - phaseStartNs;
 
         projectMateBreakpoints(chromosome, variants, 1, loadEnd);
 
@@ -1601,6 +1799,7 @@ public class VcfManager {
 
         // Phase 2: annotate once (existing alleles keep their annotation).
         // Annotate-all already owns the busy overlay — no separate begin/end flash.
+        phaseStartNs = System.nanoTime();
         try {
             annotator.annotate(variants, chromosome);
             noteObservedEffectsFromList(variants);
@@ -1608,9 +1807,12 @@ public class VcfManager {
             warnings.add("Annotation failed for " + chromosome + ": " + t.getMessage());
             return 0;
         }
+        long annotateNs = System.nanoTime() - phaseStartNs;
 
+        phaseStartNs = System.nanoTime();
         variants.retainVariants(filter::passesCacheRetention);
         variants.rebuildVisibleChain(filter);
+        long rebuildNs = System.nanoTime() - phaseStartNs;
 
         // Mark the variants as annotated and store the filter info.
         // Use Long.MAX_VALUE so isFullChromosomeCached / RegionFetchCache agree with
@@ -1623,6 +1825,17 @@ public class VcfManager {
         variants.setVcfCountWhenLoaded(files.size());
         markVcfRegionFetched(chromosome, 1, Long.MAX_VALUE, variants);
         variantsRevision.incrementAndGet();
+
+        System.err.printf(
+            "[VcfManager] annotate-all timing chrom=%s vcfs=%d reusedReaders=%d listSize=%d "
+                + "stream=%.2fs annotate=%.2fs rebuild=%.2fs%n",
+            chromosome,
+            vcfsToStream.size(),
+            (int) vcfsToStream.stream().filter(v -> v.reader != null).count(),
+            variants.size(),
+            streamNs / 1e9,
+            annotateNs / 1e9,
+            rebuildNs / 1e9);
         return variants.size();
     }
 
@@ -1792,7 +2005,19 @@ public class VcfManager {
             if (abortRequested != null && abortRequested.getAsBoolean()) {
                 throw new InterruptedException("Variant stream aborted");
             }
-            if (vcfData == null || vcfData.file == null) {
+            if (vcfData == null || vcfData.file == null || vcfData.loader == null) {
+                continue;
+            }
+
+            try {
+                if (!vcfData.headerBound) {
+                    ensureVcfHeaderBound(vcfData, null);
+                }
+            } catch (IOException e) {
+                if (warningsOut != null) {
+                    warningsOut.add("Header bind failed for " + vcfData.file.getName()
+                        + ": " + e.getMessage());
+                }
                 continue;
             }
 
@@ -1815,7 +2040,13 @@ public class VcfManager {
                 fileEnd = Math.max(end, chromEnd);
             }
 
-            try (VcfReader reader = new VcfReader(vcfData.file.toPath())) {
+            VcfReader ownedReader = null;
+            VcfReader reader = vcfData.reader;
+            try {
+                if (reader == null) {
+                    ownedReader = new VcfReader(vcfData.file.toPath());
+                    reader = ownedReader;
+                }
                 vcfData.loader.setVcfReader(reader);
                 vcfData.loader.setTypeObserver(vcfData::noteType);
                 vcfData.loader.setAutoAdmitNewType(type -> {
@@ -1849,6 +2080,12 @@ public class VcfManager {
                 vcfData.loader.setTypeObserver(null);
                 vcfData.loader.setAutoAdmitNewType(null);
                 vcfData.loader.setVcfReader(null);
+                if (ownedReader != null) {
+                    try {
+                        ownedReader.close();
+                    } catch (IOException ignored) {
+                    }
+                }
             }
 
             samplesDone = Math.min(samplesTotal, samplesDone + mappedForFile);
@@ -2955,6 +3192,7 @@ public class VcfManager {
         String filterKey = filterSnapshot.toLoadIdentityKey();
         int vcfCount = loadedVcfs.size();
 
+        // Full-list walks are CPU-heavy — keep them off the FX thread when possible.
         EnumSet<VcfVariantType> cacheTypes = EnumSet.noneOf(VcfVariantType.class);
         EnumSet<VariantEffect> cacheEffects = EnumSet.noneOf(VariantEffect.class);
         for (VariantList list : lists.values()) {
@@ -2987,24 +3225,54 @@ public class VcfManager {
             }
         }
 
-        DrawStackManager stackManager = ServiceRegistry.getInstance().getDrawStackManager();
-        lastLoadedChromosome = null;
         // Visibility uses the load-time expansion so empty unobserved class slices
         // do not hide variants that the cache already contains.
         VariantFilter visibilityFilter = loadTimeFilterSnapshot();
+        String openChrom = null;
+        DrawStackManager stackManager = ServiceRegistry.getInstance().getDrawStackManager();
         for (DrawStack stack : stackManager.getStacks()) {
             String chrom = stack.getChromosome();
             VariantList list = chrom != null ? findCachedVariantList(chrom) : null;
             if (list != null) {
-                lastLoadedChromosome = chrom;
+                openChrom = chrom;
                 list.ensureVisibleChain(visibilityFilter);
             }
         }
-        updateCanvasesWithVariants(null);
-        calculateDensityOnAllCanvases();
-        variantsRevision.incrementAndGet();
-        GenomicCanvas.update.set(!GenomicCanvas.update.get());
-        fireAndClearChromosomeReadyCallback();
+        // Also prep other cached chromosomes off FX so later switches stay snappy.
+        for (VariantList list : lists.values()) {
+            if (list != null && !list.isEmpty()) {
+                list.ensureVisibleChain(visibilityFilter);
+            }
+        }
+        final String lastChrom = openChrom;
+
+        Runnable fxAttach = () -> {
+            lastLoadedChromosome = lastChrom;
+            updateCanvasesWithVariants(null);
+            calculateDensityOnAllCanvases();
+            variantsRevision.incrementAndGet();
+            GenomicCanvas.update.set(!GenomicCanvas.update.get());
+            fireAndClearChromosomeReadyCallback();
+        };
+        if (Platform.isFxApplicationThread()) {
+            fxAttach.run();
+        } else {
+            CountDownLatch latch = new CountDownLatch(1);
+            Platform.runLater(() -> {
+                try {
+                    fxAttach.run();
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                if (!latch.await(60, TimeUnit.SECONDS)) {
+                    System.err.println("Timed out attaching cached variants on FX");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         // Do not call loadVariantsForCurrentView() here. Session restore already
         // installed annotated alleles (incl. control AF); a follow-up load often
         // rematerializes the open chromosome when the UI filter key differs from
@@ -3217,17 +3485,20 @@ public class VcfManager {
         return loadedVcfs.isEmpty() ? null : loadedVcfs.get(0).file;
     }
     public static class VcfData {
-        public VcfReader reader; // public: closed after header parse, null thereafter
-        final VariantLoader loader;
+        public VcfReader reader; // usually null after header parse; held open during annotate-all
+        /** Replaced on first {@link #ensureVcfHeaderBound} when opened without a header. */
+        public VariantLoader loader;
         final File file;
         /** Contig prefix in this VCF ({@code ""} or {@code "chr"}). */
-        public final String chromPrefix;
+        public String chromPrefix;
         /** ##INFO definitions captured at open (before the reader is closed). */
-        final List<VcfHeaderFieldDef> infoHeaderFields;
+        List<VcfHeaderFieldDef> infoHeaderFields;
         /** ##FILTER definitions captured at open. */
-        final List<VcfHeaderFieldDef> filterHeaderFields;
+        List<VcfHeaderFieldDef> filterHeaderFields;
         /** ##FORMAT definitions captured at open. */
-        final List<VcfHeaderFieldDef> formatHeaderFields;
+        List<VcfHeaderFieldDef> formatHeaderFields;
+        /** False until header sample columns / INFO defs are bound. */
+        public volatile boolean headerBound;
         /**
          * Variant types seen while streaming this file (before load filters).
          * Cleared only when this VCF is unloaded.
@@ -3280,6 +3551,7 @@ public class VcfManager {
             this.infoHeaderFields = reader != null ? reader.getInfoHeaderDefs() : List.of();
             this.filterHeaderFields = reader != null ? reader.getFilterHeaderDefs() : List.of();
             this.formatHeaderFields = reader != null ? reader.getFormatHeaderDefs() : List.of();
+            this.headerBound = reader != null;
             seedExpectedEffectsFromKind();
         }
 
@@ -3302,6 +3574,11 @@ public class VcfManager {
                 filterHeaderFields != null ? List.copyOf(filterHeaderFields) : List.of();
             this.formatHeaderFields =
                 formatHeaderFields != null ? List.copyOf(formatHeaderFields) : List.of();
+            // Metadata restore already has sample names; treat as bound unless empty.
+            this.headerBound = loader != null && loader.getTotalVcfSampleCount() > 0
+                && (infoHeaderFields != null && !infoHeaderFields.isEmpty()
+                    || filterHeaderFields != null && !filterHeaderFields.isEmpty()
+                    || formatHeaderFields != null && !formatHeaderFields.isEmpty());
             seedExpectedEffectsFromKind();
         }
 

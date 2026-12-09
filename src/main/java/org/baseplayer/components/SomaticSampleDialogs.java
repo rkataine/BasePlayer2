@@ -26,7 +26,7 @@ public final class SomaticSampleDialogs {
   /**
    * Ask whether two-column VCFs in this project should be treated as somatic
    * (tumor + matched normal). Primary = Yes (somatic), secondary = No (keep both).
-   * Saves the tumor-name pattern from the dialog when confirmed Yes.
+   * Saves the tumor- and normal-name patterns from the dialog when confirmed Yes.
    */
   public static boolean askSomaticMode(
       Window owner, String fileName, String sample1, String sample2) {
@@ -42,32 +42,40 @@ public final class SomaticSampleDialogs {
     dialog.addHint(
         "How the tumor column is chosen (in order):\n"
             + "1. Your tumor-name pattern below (same * wildcards as sample filter)\n"
-            + "2. Built-in name cues: tumor / somatic / _t_ / tk vs normal / nk / germline\n"
-            + "3. First variant GT: the 0/0 column is treated as normal\n"
-            + "4. If still unclear, you are asked to pick");
+            + "2. Your normal/parental-name pattern (other column = tumor)\n"
+            + "3. Built-in name cues: tumor / somatic / _t_ / tk vs normal / nk / germline\n"
+            + "4. First variant GT: the 0/0 column is treated as normal\n"
+            + "5. If still unclear, you are asked to pick");
 
-    TextField patternField = tumorPatternField(session.getSomaticTumorNamePattern());
+    TextField tumorField = patternField(
+        session.getSomaticTumorNamePattern(), "e.g. *tk* or *_T or tumor");
+    TextField normalField = patternField(
+        session.getSomaticNormalNamePattern(), "e.g. BG or *nk* or normal");
     Label preview = AppDialog.hintLabel("");
     preview.setStyle(AppDialog.MESSAGE_STYLE);
     Runnable refreshPreview = () -> preview.setText(
-        previewForSamples(sample1, sample2, patternField.getText()));
-    patternField.textProperty().addListener((obs, o, n) -> refreshPreview.run());
+        previewForSamples(sample1, sample2, tumorField.getText(), normalField.getText()));
+    tumorField.textProperty().addListener((obs, o, n) -> refreshPreview.run());
+    normalField.textProperty().addListener((obs, o, n) -> refreshPreview.run());
     refreshPreview.run();
 
     VBox patternBox = new VBox(6,
         AppDialog.hintLabel("Tumor-name pattern (optional)"),
-        patternField,
+        tumorField,
+        AppDialog.hintLabel("Normal/parental-name pattern (optional)"),
+        normalField,
         preview);
     patternBox.setPadding(new Insets(4, 0, 0, 0));
     dialog.addContent(patternBox);
 
     dialog.addSecondaryButton("No, keep both");
     dialog.addPrimaryButton("Yes, somatic");
-    AppDialog.focusWhenShown(dialog.stage, patternField, false);
+    AppDialog.focusWhenShown(dialog.stage, normalField, false);
     if (!dialog.showAndWaitConfirmed()) {
       return false;
     }
-    session.setSomaticTumorNamePattern(patternField.getText());
+    session.setSomaticTumorNamePattern(tumorField.getText());
+    session.setSomaticNormalNamePattern(normalField.getText());
     return true;
   }
 
@@ -76,7 +84,7 @@ public final class SomaticSampleDialogs {
   /**
    * Ask which of two columns is the tumor. Returns null if cancelled
    * (secondary button) — caller leaves mapping unchanged.
-   * Saves an updated tumor-name pattern when confirmed.
+   * Saves updated tumor/normal-name patterns when confirmed.
    */
   public static TumorPickResult askTumorSample(
       Window owner,
@@ -88,13 +96,16 @@ public final class SomaticSampleDialogs {
     dialog.addTitle("Which sample is the tumor?");
     dialog.addMessage(
         "Could not tell tumor from normal by name alone for this file. "
-            + "Pick the tumor column, or refine the tumor-name pattern.");
+            + "Pick the tumor column, or refine the name patterns.");
 
     dialog.addHint(
-        "Selection order: your pattern → built-in name cues (tumor/tk vs normal/nk) "
-            + "→ first-variant 0/0 GT → this dialog.");
+        "Selection order: tumor pattern → normal pattern → built-in name cues "
+            + "(tumor/tk vs normal/nk) → first-variant 0/0 GT → this dialog.");
 
-    TextField patternField = tumorPatternField(session.getSomaticTumorNamePattern());
+    TextField tumorField = patternField(
+        session.getSomaticTumorNamePattern(), "e.g. *tk* or *_T or tumor");
+    TextField normalField = patternField(
+        session.getSomaticNormalNamePattern(), "e.g. BG or *nk* or normal");
 
     ToggleGroup group = new ToggleGroup();
     RadioButton r1 = tumorRadio(sample1);
@@ -106,10 +117,14 @@ public final class SomaticSampleDialogs {
 
     Label preview = AppDialog.hintLabel("");
     Runnable applyPatternToRadios = () -> {
-      String pattern = patternField.getText();
-      String fromPattern = VariantLoader.tumorFromCustomPattern(sample1, sample2, pattern);
-      String fromNames = VariantLoader.guessTumorFromNames(sample1, sample2, pattern);
-      String suggested = fromPattern != null ? fromPattern
+      String tumorPattern = tumorField.getText();
+      String normalPattern = normalField.getText();
+      String fromTumor = VariantLoader.tumorFromCustomPattern(sample1, sample2, tumorPattern);
+      String fromNormal = VariantLoader.tumorFromNormalPattern(sample1, sample2, normalPattern);
+      String fromNames = VariantLoader.guessTumorFromNames(
+          sample1, sample2, tumorPattern, normalPattern);
+      String suggested = fromTumor != null ? fromTumor
+          : fromNormal != null ? fromNormal
           : fromNames != null ? fromNames
           : defaultTumor;
       if (suggested != null && suggested.equals(sample2)) {
@@ -117,9 +132,10 @@ public final class SomaticSampleDialogs {
       } else {
         r1.setSelected(true);
       }
-      preview.setText(previewForSamples(sample1, sample2, pattern));
+      preview.setText(previewForSamples(sample1, sample2, tumorPattern, normalPattern));
     };
-    patternField.textProperty().addListener((obs, o, n) -> applyPatternToRadios.run());
+    tumorField.textProperty().addListener((obs, o, n) -> applyPatternToRadios.run());
+    normalField.textProperty().addListener((obs, o, n) -> applyPatternToRadios.run());
 
     if (defaultTumor != null && defaultTumor.equals(sample2)) {
       r2.setSelected(true);
@@ -135,7 +151,9 @@ public final class SomaticSampleDialogs {
 
     VBox choices = new VBox(8,
         AppDialog.hintLabel("Tumor-name pattern (optional)"),
-        patternField,
+        tumorField,
+        AppDialog.hintLabel("Normal/parental-name pattern (optional)"),
+        normalField,
         preview,
         r1,
         r2,
@@ -145,11 +163,12 @@ public final class SomaticSampleDialogs {
 
     dialog.addSecondaryButton("Cancel");
     dialog.addPrimaryButton("Use tumor");
-    AppDialog.focusWhenShown(dialog.stage, patternField, false);
+    AppDialog.focusWhenShown(dialog.stage, normalField, false);
     if (!dialog.showAndWaitConfirmed()) {
       return null;
     }
-    session.setSomaticTumorNamePattern(patternField.getText());
+    session.setSomaticTumorNamePattern(tumorField.getText());
+    session.setSomaticNormalNamePattern(normalField.getText());
     Object selected = group.getSelectedToggle() != null
         ? group.getSelectedToggle().getUserData()
         : null;
@@ -159,13 +178,13 @@ public final class SomaticSampleDialogs {
     return new TumorPickResult(tumor, applyRest.isSelected());
   }
 
-  private static TextField tumorPatternField(String initial) {
+  private static TextField patternField(String initial, String prompt) {
     TextField field = new TextField(initial != null ? initial : "");
-    field.setPromptText("e.g. *tk* or *_T or tumor");
+    field.setPromptText(prompt);
     field.setStyle(FIELD_STYLE);
     field.setTooltip(new Tooltip(
-        "Match the tumor sample name. Use * as a wildcard (same as sample filter), "
-            + "e.g. *tk*, *_tum_*, or a letter/token like T."));
+        "Match sample names. Use * as a wildcard (same as sample filter), "
+            + "or a literal token like BG / tumor / nk."));
     field.setMaxWidth(Double.MAX_VALUE);
     return field;
   }
@@ -177,13 +196,15 @@ public final class SomaticSampleDialogs {
     return radio;
   }
 
-  private static String previewForSamples(String sample1, String sample2, String pattern) {
-    String trimmed = pattern != null ? pattern.trim() : "";
-    boolean m1 = VariantLoader.nameMatchesTumorPattern(sample1, trimmed);
-    boolean m2 = VariantLoader.nameMatchesTumorPattern(sample2, trimmed);
+  private static String previewForSamples(
+      String sample1, String sample2, String tumorPattern, String normalPattern) {
+    String tumorTrimmed = tumorPattern != null ? tumorPattern.trim() : "";
+    String normalTrimmed = normalPattern != null ? normalPattern.trim() : "";
     StringBuilder sb = new StringBuilder();
-    if (!trimmed.isEmpty()) {
-      sb.append("Pattern \"").append(trimmed).append("\": ");
+    if (!tumorTrimmed.isEmpty()) {
+      boolean m1 = VariantLoader.nameMatchesTumorPattern(sample1, tumorTrimmed);
+      boolean m2 = VariantLoader.nameMatchesTumorPattern(sample2, tumorTrimmed);
+      sb.append("Tumor pattern \"").append(tumorTrimmed).append("\": ");
       if (m1 && !m2) {
         sb.append(sample1).append(" matches → tumor");
       } else if (m2 && !m1) {
@@ -195,12 +216,33 @@ public final class SomaticSampleDialogs {
       }
       sb.append('\n');
     }
-    String tumor = VariantLoader.guessTumorFromNames(sample1, sample2, trimmed);
+    if (!normalTrimmed.isEmpty()) {
+      boolean m1 = VariantLoader.nameMatchesTumorPattern(sample1, normalTrimmed);
+      boolean m2 = VariantLoader.nameMatchesTumorPattern(sample2, normalTrimmed);
+      sb.append("Normal pattern \"").append(normalTrimmed).append("\": ");
+      if (m1 && !m2) {
+        sb.append(sample1).append(" matches → normal (").append(sample2).append(" tumor)");
+      } else if (m2 && !m1) {
+        sb.append(sample2).append(" matches → normal (").append(sample1).append(" tumor)");
+      } else if (m1 && m2) {
+        sb.append("both match (ambiguous)");
+      } else {
+        sb.append("no match on either column");
+      }
+      sb.append('\n');
+    }
+    String tumor = VariantLoader.guessTumorFromNames(
+        sample1, sample2, tumorTrimmed, normalTrimmed);
     if (tumor != null) {
       String normal = tumor.equals(sample1) ? sample2 : sample1;
-      String via = VariantLoader.tumorFromCustomPattern(sample1, sample2, trimmed) != null
-          ? "your pattern"
-          : "built-in name cues";
+      String via;
+      if (VariantLoader.tumorFromCustomPattern(sample1, sample2, tumorTrimmed) != null) {
+        via = "tumor pattern";
+      } else if (VariantLoader.tumorFromNormalPattern(sample1, sample2, normalTrimmed) != null) {
+        via = "normal pattern";
+      } else {
+        via = "built-in name cues";
+      }
       sb.append("Would select tumor: ").append(tumor)
           .append(" (normal: ").append(normal).append(", via ").append(via).append(')');
     } else {

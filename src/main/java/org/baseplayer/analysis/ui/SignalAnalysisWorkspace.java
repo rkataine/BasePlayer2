@@ -930,8 +930,8 @@ public final class SignalAnalysisWorkspace {
                 + "marker ALT (missing call or HomRef) the site is AA; if the child is "
                 + "homozygous ALT it is BB. Each LOH segment stores one majority AA/BB "
                 + "label. Turning this on shows GT on expanded sample rows and splits "
-                + "Excel into one merged row per genotype (AA / BB / …) with n_signal "
-                + "and semicolon-separated samples."),
+                + "Excel into one merged row per genotype (AA / BB / …) with Sample count "
+                + "and semicolon-separated Samples."),
         new InfoModal.Section(
             "When to use it",
             "Use this when allele identity is known from variant presence alone — for "

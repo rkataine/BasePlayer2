@@ -93,34 +93,49 @@ public final class SessionRuntime {
             org.baseplayer.services.LoadingManager loading =
                 org.baseplayer.services.LoadingManager.get();
             // Kick overall progress early so ETA can estimate after the first second.
+            long t0 = System.nanoTime();
             loading.setProgress(0.05);
             loading.setDetailMessage("Restoring sample tracks…");
             restoreSampleTracks(document, projectFile, warnings);
+            logOpenPhase("restoreSampleTracks", t0);
 
-            loading.setProgress(0.30);
+            t0 = System.nanoTime();
+            loading.setProgress(0.28);
             loading.setDetailMessage("Opening VCF files…");
             restoreVcfs(document, projectFile, warnings);
+            logOpenPhase("restoreVcfs", t0);
 
             Map<String, VariantList> cachedVariants = Map.of();
             try {
-              loading.setProgress(0.45);
+              t0 = System.nanoTime();
+              loading.setProgress(0.42);
               loading.setDetailMessage("Reading variant cache…");
               cachedVariants = VariantCacheStore.readSessionCache(projectFile, warnings);
+              logOpenPhase("readVariantCache", t0);
             } catch (Exception e) {
               warnings.add("Failed to read variant cache: " + e.getMessage());
             }
 
-            loading.setProgress(0.60);
+            t0 = System.nanoTime();
+            loading.setProgress(0.55);
             loading.setDetailMessage("Restoring matrices…");
             restoreMatrices(document, projectFile, warnings);
+            logOpenPhase("restoreMatrices", t0);
 
-            loading.clearDetail();
-            loading.setProgress(0.90);
-            return cachedVariants;
-          },
-          cachedVariants -> {
-            try {
-              restoreFeatureTracks(document, projectFile, warnings);
+            // Feature file IO off FX; publish list on FX with filters/stacks.
+            t0 = System.nanoTime();
+            loading.setProgress(0.68);
+            loading.setDetailMessage("Restoring feature tracks…");
+            List<Track> preparedFeatures = buildFeatureTracks(document, projectFile, warnings);
+            logOpenPhase("buildFeatureTracks", t0);
+
+            t0 = System.nanoTime();
+            loading.setProgress(0.74);
+            loading.setDetailMessage("Applying view…");
+            final List<Track> featuresToAdd = preparedFeatures;
+            runOnFxAndWait(() -> {
+              long fx0 = System.nanoTime();
+              publishFeatureTracks(featuresToAdd);
               restoreFiltersAndViewports(document);
               restoreStacks(document);
               restoreUiDividers(document);
@@ -129,24 +144,38 @@ public final class SessionRuntime {
               if (projectFile != null) {
                 UserPreferences.addRecentProject(projectFile.toFile());
               }
-              GenomicCanvas.update.set(!GenomicCanvas.update.get());
+              logOpenPhase("fxPublishView", fx0);
+            });
+            logOpenPhase("applyViewTotal", t0);
 
-              boolean usedCache = false;
-              if (cachedVariants != null && !cachedVariants.isEmpty()) {
-                usedCache = VcfManager.getInstance().installCachedVariantLists(cachedVariants);
-              }
+            boolean usedCache = false;
+            if (cachedVariants != null && !cachedVariants.isEmpty()) {
+              t0 = System.nanoTime();
+              loading.setProgress(0.82);
+              loading.setDetailMessage("Installing variant cache…");
+              usedCache = VcfManager.getInstance().installCachedVariantLists(cachedVariants);
+              logOpenPhase("installCachedVariantLists", t0);
+            }
 
+            t0 = System.nanoTime();
+            loading.setProgress(0.88);
+            loading.setDetailMessage("Installing analysis cache…");
+            try {
+              AnalysisResultStore.installSessionCache(projectFile, warnings);
+            } catch (Exception e) {
+              warnings.add("Failed to install analysis cache: " + e.getMessage());
+            }
+            logOpenPhase("installAnalysisCache", t0);
+
+            final boolean cacheInstalled = usedCache;
+            t0 = System.nanoTime();
+            loading.setProgress(0.94);
+            loading.setDetailMessage("Opening Analysis…");
+            runOnFxAndWait(() -> {
+              long fx0 = System.nanoTime();
               // Sample tracks + matrices are live — rematch named Signal datasets now.
               org.baseplayer.analysis.ComparisonContext.get()
                   .restoreSignalDatasetsAfterTracks(document);
-
-              // Finished Annotate/DE/enrichment/patterns — before Analysis Manager opens
-              // so tables hydrate from session without recompute.
-              try {
-                AnalysisResultStore.installSessionCache(projectFile, warnings);
-              } catch (Exception e) {
-                warnings.add("Failed to install analysis cache: " + e.getMessage());
-              }
 
               boolean hasVcf = VcfManager.getInstance().hasLoadedVcf();
               boolean hasSignal =
@@ -154,7 +183,7 @@ public final class SessionRuntime {
                       || org.baseplayer.analysis.manager.AnalysisManagerFacade
                           .hasComparableSignalData();
               if (hasVcf) {
-                if (!usedCache) {
+                if (!cacheInstalled) {
                   VcfManager.getInstance().loadVariantsForCurrentView();
                 }
                 org.baseplayer.analysis.manager.AnalysisManagerFacade.open(
@@ -162,22 +191,29 @@ public final class SessionRuntime {
                 org.baseplayer.controllers.MainController.initializeLoadRegionButton();
                 org.baseplayer.controllers.MainController.addLoadRegionButtonToViewport();
               }
-              // Signal tracks/matrices are restored above; open Analysis and hydrate
-              // cached results (or annotate when no analysis cache was installed).
               if (hasSignal) {
                 if (hasVcf) {
                   org.baseplayer.analysis.manager.AnalysisManagerController signalCtrl =
                       org.baseplayer.analysis.manager.AnalysisManagerFacade.getController();
                   if (signalCtrl != null) {
                     signalCtrl.refreshSignalSources();
-                    // Named Signal tabs (e.g. RNA) sit beside Point/SV — select active dataset.
                     signalCtrl.selectSignalMode();
                   }
                 } else {
                   org.baseplayer.analysis.manager.AnalysisManagerFacade.openForSignalAnalysis();
                 }
               }
+              GenomicCanvas.update.set(!GenomicCanvas.update.get());
+              logOpenPhase("fxOpenAnalysis", fx0);
+            });
+            logOpenPhase("openAnalysisTotal", t0);
 
+            loading.clearDetail();
+            loading.setProgress(1.0);
+            return Boolean.TRUE;
+          },
+          ignored -> {
+            try {
               if (!warnings.isEmpty()) {
                 System.err.println("Session open warnings:");
                 for (String w : warnings) {
@@ -192,6 +228,13 @@ public final class SessionRuntime {
             }
           });
     });
+  }
+
+  private static void logOpenPhase(String phase, long startNanos) {
+    long ms = (System.nanoTime() - startNanos) / 1_000_000L;
+    if (ms >= 50) {
+      System.out.println("[project-open] " + phase + " " + ms + "ms");
+    }
   }
 
   static VariantFilter filterFromSpec(ProjectDocument.VariantFilterSpec spec) {
@@ -366,6 +409,7 @@ public final class SessionRuntime {
         applySignalLayout(track, trackSpec.signalLayout);
         applyTrackGroupMembership(track, trackSpec.groupIds, registry);
         applyTrackTags(track, trackSpec.tags);
+        applyTrackInclusionAndMetadata(track, trackSpec);
         restored.add(track);
       } catch (Exception e) {
         warnings.add("Failed to restore sample track "
@@ -376,13 +420,22 @@ public final class SessionRuntime {
       return;
     }
     runOnFxAndWait(() -> {
-      for (SampleTrack track : restored) {
-        registry.getSampleTracks().add(track);
-        registry.getSampleList().add(track.getDisplayName());
+      long fx0 = System.nanoTime();
+      // One list mutation — per-add side effects are O(N²) and freeze FX on big projects.
+      registry.beginBatchTrackMutation();
+      try {
+        registry.getSampleTracks().setAll(restored);
+        registry.getSampleList().clear();
+        for (SampleTrack track : restored) {
+          registry.getSampleList().add(track.getDisplayName());
+        }
+      } finally {
+        registry.endBatchTrackMutation();
       }
       if (!restored.isEmpty()) {
         registry.includeNewTracksAtEndResetHeight();
       }
+      logOpenPhase("fxPublishSampleTracks(" + restored.size() + ")", fx0);
     });
     restoreTableSamples(salmonPaths, otherTablePaths, warnings, projectFile);
   }
@@ -509,6 +562,16 @@ public final class SessionRuntime {
       return org.baseplayer.samples.SampleTag.CHILD;
     }
     return null;
+  }
+
+  private static void applyTrackInclusionAndMetadata(
+      SampleTrack track, ProjectDocument.SampleTrackSpec trackSpec) {
+    if (track == null || trackSpec == null) {
+      return;
+    }
+    track.setIncludedInProject(
+        trackSpec.includedInProject == null || Boolean.TRUE.equals(trackSpec.includedInProject));
+    track.setMetadata(trackSpec.metadata);
   }
 
   private static void applyTrackGroupMembership(
@@ -691,15 +754,18 @@ public final class SessionRuntime {
         policy);
   }
 
-  private static void restoreFeatureTracks(
+  /**
+   * Construct feature tracks off the FX thread (BED/BigWig IO). Caller publishes
+   * via {@link #publishFeatureTracks} on FX.
+   */
+  private static List<Track> buildFeatureTracks(
       ProjectDocument document, Path projectFile, List<String> warnings) {
+    List<Track> built = new ArrayList<>();
+    if (document == null || document.featureTracks == null) {
+      return built;
+    }
     FeatureTrackViewportRegistry features =
         ServiceRegistry.getInstance().getFeatureTrackViewportRegistry();
-
-    // Legacy sessions without a featureTracks section start with an empty feature strip.
-    if (document.featureTracks == null) {
-      return;
-    }
 
     for (ProjectDocument.FeatureTrackSpec spec : document.featureTracks) {
       if (spec == null || spec.kind == null) {
@@ -717,7 +783,7 @@ public final class SessionRuntime {
             BedTrack bed = new BedTrack(path);
             applyFeatureAppearance(bed, spec);
             bed.startFeatureNameDiscovery();
-            features.addFeatureTrack(bed);
+            built.add(bed);
           }
           case "bigwig" -> {
             Path path = PathResolver.resolve(spec.path, spec.pathRelative, projectFile);
@@ -727,7 +793,7 @@ public final class SessionRuntime {
             }
             BigWigTrack bw = new BigWigTrack(path);
             applyFeatureAppearance(bw, spec);
-            features.addFeatureTrack(bw);
+            built.add(bw);
           }
           case "jaspar" -> {
             Path path = PathResolver.resolve(spec.path, spec.pathRelative, projectFile);
@@ -743,7 +809,7 @@ public final class SessionRuntime {
               motif.setPvalue(spec.motifPvalue);
             }
             applyFeatureAppearance(motif, spec);
-            features.addFeatureTrack(motif);
+            built.add(motif);
           }
           case "ucsc" -> {
             Track existing = findFeatureByUcscId(features, spec.ucscTrackId);
@@ -753,7 +819,7 @@ public final class SessionRuntime {
               String display = spec.displayName != null ? spec.displayName : spec.ucscTrackId;
               FeatureTrack track = FeatureTrack.forUcscTrack(spec.ucscTrackId, display);
               applyFeatureAppearance(track, spec);
-              features.addFeatureTrack(track);
+              built.add(track);
             }
           }
           case "gnomad" -> {
@@ -763,13 +829,27 @@ public final class SessionRuntime {
             } else {
               FeatureTrack gnomad = DefaultFeatureTracks.createGnomad();
               applyFeatureAppearance(gnomad, spec);
-              features.addFeatureTrack(gnomad);
+              built.add(gnomad);
             }
           }
           default -> { /* ignore */ }
         }
       } catch (Exception e) {
         warnings.add("Failed to restore feature track (" + kind + "): " + e.getMessage());
+      }
+    }
+    return built;
+  }
+
+  private static void publishFeatureTracks(List<Track> tracks) {
+    if (tracks == null || tracks.isEmpty()) {
+      return;
+    }
+    FeatureTrackViewportRegistry features =
+        ServiceRegistry.getInstance().getFeatureTrackViewportRegistry();
+    for (Track track : tracks) {
+      if (track != null) {
+        features.addFeatureTrack(track);
       }
     }
   }

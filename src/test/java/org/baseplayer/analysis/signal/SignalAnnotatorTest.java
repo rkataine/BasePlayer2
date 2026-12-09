@@ -107,7 +107,7 @@ class SignalAnnotatorTest {
         1 + SignalAnnotator.MAX_EXPAND_SAMPLES,
         result.rows().get(0).groups().size());
     assertTrue(SignalAnnotator.isCohortExpandSummary(result.rows().get(0).groups().get(0)));
-    // Samples column / n_signal must use true event count, not slim groups().size().
+    // Samples column / Sample count must use true event count, not slim groups().size().
     assertEquals(n, SignalAnnotator.annotationEventCount(result.rows().get(0)));
     assertEquals(n, result.rows().get(0).groups().get(0).nTotal());
   }

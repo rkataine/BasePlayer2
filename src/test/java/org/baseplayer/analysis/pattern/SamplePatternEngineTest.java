@@ -5,7 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.baseplayer.samples.SampleGroup;
 import org.baseplayer.samples.SampleTrack;
@@ -84,10 +87,24 @@ class SamplePatternEngineTest {
     assertEquals(6, result.sampleFeature().length);
     assertEquals(result.selectedFeatures().size(), result.sampleFeature()[0].length);
     assertTrue(result.zScored());
+
+    assertNotNull(result.sampleDendrogram());
+    assertNotNull(result.featureDendrogram());
+    assertDendrogramShape(result.sampleDendrogram(), 6);
+    assertDendrogramShape(result.featureDendrogram(), result.selectedFeatures().size());
+    assertPermutation(result.featureLeafOrder(), result.selectedFeatures().size());
+
+    // Cut clusters stay contiguous in dendrogram leaf order.
+    int[] order = result.leafOrder();
+    assertEquals(result.clusterOfTrack()[order[0]], result.clusterOfTrack()[order[1]]);
+    assertEquals(result.clusterOfTrack()[order[0]], result.clusterOfTrack()[order[2]]);
+    assertEquals(result.clusterOfTrack()[order[3]], result.clusterOfTrack()[order[4]]);
+    assertEquals(result.clusterOfTrack()[order[3]], result.clusterOfTrack()[order[5]]);
+    assertTrue(result.clusterOfTrack()[order[0]] != result.clusterOfTrack()[order[3]]);
   }
 
   @Test
-  void fromGroupComparisonBuildsCohortOrderedHeatmap() {
+  void fromGroupComparisonBiclustersSamplesAndFeatures() {
     SampleRegistry registry = new SampleRegistry();
     SampleGroup gA = registry.createSampleGroup("Tumor");
     SampleGroup gB = registry.createSampleGroup("Normal");
@@ -130,10 +147,26 @@ class SamplePatternEngineTest {
     assertEquals(6, heat.tracks().size());
     assertEquals("Tumor", heat.clusterLabel(0));
     assertEquals("Normal", heat.clusterLabel(1));
-    // Cohort order: all Tumor then all Normal.
-    assertEquals(0, heat.clusterOfTrack()[heat.leafOrder()[0]]);
-    assertEquals(0, heat.clusterOfTrack()[heat.leafOrder()[2]]);
-    assertEquals(1, heat.clusterOfTrack()[heat.leafOrder()[3]]);
+
+    // Cohort labels remain on clusterOfTrack regardless of dendrogram leaf order.
+    int tumors = 0;
+    int normals = 0;
+    for (int c : heat.clusterOfTrack()) {
+      if (c == 0) {
+        tumors++;
+      } else if (c == 1) {
+        normals++;
+      }
+    }
+    assertEquals(3, tumors);
+    assertEquals(3, normals);
+
+    assertNotNull(heat.sampleDendrogram());
+    assertNotNull(heat.featureDendrogram());
+    assertDendrogramShape(heat.sampleDendrogram(), 6);
+    assertDendrogramShape(heat.featureDendrogram(), 3);
+    assertPermutation(heat.leafOrder(), 6);
+    assertPermutation(heat.featureLeafOrder(), 3);
   }
 
   @Test
@@ -168,5 +201,63 @@ class SamplePatternEngineTest {
     assertEquals(c[order[3]], c[order[4]]);
     assertEquals(c[order[3]], c[order[5]]);
     assertTrue(c[order[0]] != c[order[3]]);
+
+    SamplePatternEngine.Dendrogram tree = SamplePatternEngine.hierarchicalCluster(dist);
+    assertDendrogramShape(tree, 6);
+  }
+
+  @Test
+  void ensureDendrogramsFillsMissingTrees() {
+    List<SampleTrack> tracks = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      tracks.add(new SampleTrack("S" + i));
+    }
+    double[][] matrix = {
+        {1, 0, 1},
+        {1.1, 0.1, 0.9},
+        {0, 1, 0},
+        {0.1, 1.1, 0.05}
+    };
+    SamplePatternEngine.Result bare = new SamplePatternEngine.Result(
+        tracks,
+        new int[] {0, 0, 1, 1},
+        2,
+        List.of("G1", "G2", "G3"),
+        null,
+        "bare",
+        new int[] {0, 1, 2, 3},
+        matrix,
+        true);
+    assertTrue(bare.sampleDendrogram() == null);
+    SamplePatternEngine.Result filled = SamplePatternEngine.ensureDendrograms(bare);
+    assertNotNull(filled.sampleDendrogram());
+    assertNotNull(filled.featureDendrogram());
+    assertDendrogramShape(filled.sampleDendrogram(), 4);
+    assertDendrogramShape(filled.featureDendrogram(), 3);
+    assertPermutation(filled.leafOrder(), 4);
+    assertPermutation(filled.featureLeafOrder(), 3);
+  }
+
+  private static void assertDendrogramShape(SamplePatternEngine.Dendrogram tree, int n) {
+    assertNotNull(tree);
+    assertEquals(n, tree.leafCount());
+    assertEquals(n - 1, tree.left().length);
+    assertEquals(n - 1, tree.right().length);
+    assertEquals(n - 1, tree.height().length);
+    for (double h : tree.height()) {
+      assertTrue(Double.isFinite(h), "merge height should be finite");
+      assertTrue(h >= 0, "merge height should be non-negative");
+    }
+    assertPermutation(tree.leafOrder(), n);
+  }
+
+  private static void assertPermutation(int[] order, int n) {
+    assertNotNull(order);
+    assertEquals(n, order.length);
+    Set<Integer> seen = new HashSet<>();
+    for (int v : order) {
+      assertTrue(v >= 0 && v < n, "index out of range: " + v);
+      assertTrue(seen.add(v), "duplicate index: " + v + " in " + Arrays.toString(order));
+    }
   }
 }

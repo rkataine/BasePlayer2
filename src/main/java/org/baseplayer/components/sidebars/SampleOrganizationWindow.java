@@ -2,7 +2,9 @@ package org.baseplayer.components.sidebars;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -10,6 +12,13 @@ import java.util.Map;
 import org.baseplayer.MainApp;
 import org.baseplayer.components.AppDialog;
 import org.baseplayer.components.ColoredToggle;
+import org.baseplayer.draw.GenomicCanvas;
+import org.baseplayer.io.SampleDataManager;
+import org.baseplayer.io.SampleIntegrityChecker;
+import org.baseplayer.io.SampleMapper;
+import org.baseplayer.io.SampleMetadataExporter;
+import org.baseplayer.io.SampleMetadataImporter;
+import org.baseplayer.project.ProjectSessionState;
 import org.baseplayer.samples.SampleGroup;
 import org.baseplayer.samples.SampleTag;
 import org.baseplayer.samples.SampleTrack;
@@ -19,6 +28,9 @@ import org.baseplayer.services.ServiceRegistry;
 import org.baseplayer.ui.theme.AppTheme;
 import org.baseplayer.utils.DrawColors;
 
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleObjectProperty;
+import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.value.ChangeListener;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
@@ -30,14 +42,20 @@ import javafx.scene.Scene;
 import javafx.application.Platform;
 import javafx.scene.control.Button;
 import javafx.scene.control.ColorPicker;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.SplitPane;
+import javafx.scene.control.TableCell;
+import javafx.scene.control.TableColumn;
+import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
+import javafx.scene.control.cell.CheckBoxTableCell;
+import javafx.scene.control.cell.TextFieldTableCell;
 import javafx.scene.input.MouseButton;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
@@ -51,12 +69,32 @@ import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
 import javafx.stage.Window;
+import javafx.util.converter.DoubleStringConverter;
 
 /**
- * Tool window for creating named sample groups, assigning tracks, and applying
- * fixed {@link SampleTag}s. Use Sample Comparison for inheritance roles afterward.
+ * Sample Manager: groups, tags, numeric metadata, and include/exclude/remove.
+ * Use Sample Comparison for inheritance roles afterward.
  */
 public final class SampleOrganizationWindow {
+
+  private enum MetaOp {
+    LT("<"),
+    LE("≤"),
+    GT(">"),
+    GE("≥"),
+    EQ("=");
+
+    private final String label;
+
+    MetaOp(String label) {
+      this.label = label;
+    }
+
+    @Override
+    public String toString() {
+      return label;
+    }
+  }
 
   private static SampleOrganizationWindow openInstance;
 
@@ -65,15 +103,16 @@ public final class SampleOrganizationWindow {
   private final ObservableList<SampleGroup> groupItems = FXCollections.observableArrayList();
   private final ObservableList<SampleTrack> memberItems = FXCollections.observableArrayList();
   private final ObservableList<SampleTrack> trackItems = FXCollections.observableArrayList();
+  private final ObservableList<String> metadataFields = FXCollections.observableArrayList();
   private final ListView<SampleGroup> groupList = new ListView<>(groupItems);
   private final ListView<SampleTrack> memberList = new ListView<>(memberItems);
-  private final ListView<SampleTrack> trackList = new ListView<>(trackItems);
+  private final TableView<SampleTrack> trackTable = new TableView<>(trackItems);
 
   {
-    // Keep selected-group styling when focus moves to Members / All tracks.
+    // Keep selected-group styling when focus moves to Members / Samples.
     groupList.getStyleClass().add("sample-list");
     memberList.getStyleClass().add("sample-list");
-    trackList.getStyleClass().add("sample-list");
+    trackTable.getStyleClass().add("sample-list");
   }
   private final TextField trackFilterField = new TextField();
   private final TextField renameField = new TextField();
@@ -82,6 +121,9 @@ public final class SampleOrganizationWindow {
   private final ColoredToggle selectAllGroupsCb = new ColoredToggle("Select all");
   private final Map<SampleTag, ToggleButton> tagToggles = new EnumMap<>(SampleTag.class);
   private final Label tagTargetLabel = new Label();
+  private final ComboBox<String> filterFieldCombo = new ComboBox<>();
+  private final ComboBox<MetaOp> filterOpCombo = new ComboBox<>();
+  private final TextField filterValueField = new TextField();
   private final ChangeListener<Number> revisionListener =
       (obs, oldVal, newVal) -> onSampleGroupsRevision();
 
@@ -99,9 +141,9 @@ public final class SampleOrganizationWindow {
     stage = new Stage(StageStyle.DECORATED);
     stage.initModality(Modality.NONE);
     stage.setResizable(true);
-    stage.setTitle("Sample Groups & Tags");
-    stage.setMinWidth(780);
-    stage.setMinHeight(480);
+    stage.setTitle("Sample Manager");
+    stage.setMinWidth(960);
+    stage.setMinHeight(560);
 
     Window resolved = owner != null ? owner : MainApp.stage;
     if (resolved != null) {
@@ -117,13 +159,12 @@ public final class SampleOrganizationWindow {
     // Opaque chrome surface — .filter-panel alone is transparent and shows a white scene fill.
     root.getStyleClass().addAll("root-pane", "dialog-surface", "filter-panel");
 
-    Label title = new Label("Sample Groups & Tags");
+    Label title = new Label("Sample Manager");
     title.getStyleClass().add("panel-title");
     Label hint = new Label(
-        "Create named groups and assign samples. Uncheck a group to leave it out of the "
-            + "project (not drawn, not used in analysis); check it again to bring it back. "
-            + "Tag tracks as Mother, Father, Child, Parental, or Marker; use Sample Comparison "
-            + "for inheritance roles.");
+        "Groups, tags, and numeric metadata. Exclude samples from drawing/analysis or remove "
+            + "them. Import a TSV (sample_name + numeric columns) or edit values in the table. "
+            + "Select by metadata filter, then Include / Exclude / Remove.");
     hint.getStyleClass().add("value-label");
     hint.setWrapText(true);
     VBox header = new VBox(4, title, hint);
@@ -132,13 +173,13 @@ public final class SampleOrganizationWindow {
     SplitPane split = new SplitPane(
         buildGroupsPane(), buildMembersPane(), buildTracksPane());
     split.setOrientation(Orientation.HORIZONTAL);
-    split.setDividerPositions(0.28, 0.58);
+    split.setDividerPositions(0.22, 0.42);
     BorderPane.setMargin(split, new Insets(10, 0, 8, 0));
     root.setCenter(split);
-    VBox bottom = new VBox(8, buildTagsPane(), buildFooter());
+    VBox bottom = new VBox(8, buildTagsPane(), buildMetadataActionsPane(), buildFooter());
     root.setBottom(bottom);
 
-    Scene scene = new Scene(root, 960, 620);
+    Scene scene = new Scene(root, 1120, 700);
     applyTheme(scene);
     scene.setFill(AppTheme.chrome().panel());
     stage.setScene(scene);
@@ -161,7 +202,7 @@ public final class SampleOrganizationWindow {
       updateTagCheckStates();
     });
 
-    trackList.getSelectionModel().getSelectedItems().addListener(
+    trackTable.getSelectionModel().getSelectedItems().addListener(
         (ListChangeListener<SampleTrack>) c -> {
           if (!syncingSelection) {
             onTrackListSelectionChanged();
@@ -173,7 +214,7 @@ public final class SampleOrganizationWindow {
             onMemberListSelectionChanged();
           }
         });
-    trackList.setOnMouseClicked(e -> {
+    trackTable.setOnMouseClicked(e -> {
       if (e.getButton() == MouseButton.PRIMARY) {
         preferMemberSelection = false;
         Platform.runLater(this::updateTagCheckStates);
@@ -399,21 +440,317 @@ public final class SampleOrganizationWindow {
   }
 
   private VBox buildTracksPane() {
-    Label heading = sectionLabel("All tracks");
+    Label heading = sectionLabel("Samples");
     trackFilterField.setPromptText("Filter by name or path…");
     trackFilterField.getStyleClass().add("filter-field");
     trackFilterField.textProperty().addListener((obs, o, n) -> refreshTrackList());
 
-    trackList.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
-    trackList.setCellFactory(list -> trackCell());
+    trackTable.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+    trackTable.setEditable(true);
+    trackTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
+    rebuildTrackTableColumns();
 
     Button add = secondaryButton("Add to selected group");
     add.setOnAction(e -> addSelectedTracks());
+    Button include = secondaryButton("Include");
+    include.setTooltip(new Tooltip("Include selected samples in drawing/analysis"));
+    include.setOnAction(e -> setSelectedIncluded(true));
+    Button exclude = secondaryButton("Exclude");
+    exclude.setTooltip(new Tooltip("Exclude selected samples from drawing/analysis"));
+    exclude.setOnAction(e -> setSelectedIncluded(false));
+    Button remove = secondaryButton("Remove…");
+    remove.setTooltip(new Tooltip("Permanently remove selected sample tracks"));
+    remove.setOnAction(e -> removeSelectedTracks());
 
-    VBox pane = new VBox(8, heading, trackFilterField, trackList, add);
-    VBox.setVgrow(trackList, Priority.ALWAYS);
+    HBox actions = new HBox(8, add, include, exclude, remove);
+    actions.setAlignment(Pos.CENTER_LEFT);
+
+    VBox pane = new VBox(8, heading, trackFilterField, trackTable, actions);
+    VBox.setVgrow(trackTable, Priority.ALWAYS);
     pane.setPadding(new Insets(0, 0, 0, 6));
     return pane;
+  }
+
+  private HBox buildMetadataActionsPane() {
+    Button importMeta = secondaryButton("Import metadata…");
+    importMeta.setOnAction(e -> {
+      SampleMetadataImporter.chooseAndImport(stage);
+      syncMetadataFieldsFromRegistry();
+      rebuildTrackTableColumns();
+      refreshTrackList();
+    });
+    Button exportMeta = secondaryButton("Export metadata…");
+    exportMeta.setOnAction(e -> SampleMetadataExporter.chooseAndExport(stage));
+    Button checkIntegrity = secondaryButton("Check integrity…");
+    checkIntegrity.setTooltip(new Tooltip(
+        "Compare included samples for missing file types/variants and metadata"));
+    checkIntegrity.setOnAction(e -> {
+      var report = SampleIntegrityChecker.checkIncluded(registry);
+      SampleIntegrityDialog.show(stage, report);
+      statusLabel.setText(report.isClean()
+          ? "Integrity check: all " + report.trackCount() + " included sample(s) look consistent."
+          : "Integrity check: " + report.tracksWithIssues() + " of "
+              + report.trackCount() + " included track(s) have issues.");
+    });
+    Button mapSamples = secondaryButton("Map samples");
+    mapSamples.setTooltip(new Tooltip(
+        "Re-match open files onto tracks by name / unique filename parts after renaming"));
+    mapSamples.setOnAction(e -> runMapSamples());
+    Button addField = secondaryButton("Add field…");
+    addField.setOnAction(e -> promptAddMetadataField());
+
+    filterFieldCombo.setPromptText("Field");
+    filterFieldCombo.setPrefWidth(110);
+    filterOpCombo.getItems().setAll(MetaOp.values());
+    filterOpCombo.getSelectionModel().select(MetaOp.LT);
+    filterOpCombo.setPrefWidth(64);
+    filterValueField.setPromptText("Value");
+    filterValueField.getStyleClass().add("filter-field");
+    filterValueField.setPrefWidth(80);
+    Button selectMatching = secondaryButton("Select matching");
+    selectMatching.setOnAction(e -> selectMatchingMetadata());
+
+    HBox row = new HBox(8,
+        importMeta, exportMeta, checkIntegrity, mapSamples, addField,
+        new Label("Filter:"), filterFieldCombo, filterOpCombo, filterValueField, selectMatching);
+    row.setAlignment(Pos.CENTER_LEFT);
+    row.setPadding(new Insets(2, 0, 0, 0));
+    return row;
+  }
+
+  private void rebuildTrackTableColumns() {
+    trackTable.getColumns().clear();
+
+    TableColumn<SampleTrack, Boolean> includedCol = new TableColumn<>("In");
+    includedCol.setPrefWidth(44);
+    includedCol.setMaxWidth(56);
+    includedCol.setEditable(true);
+    includedCol.setCellValueFactory(cell -> {
+      SampleTrack track = cell.getValue();
+      SimpleBooleanProperty prop = new SimpleBooleanProperty(
+          track != null && track.isIncludedInProject());
+      prop.addListener((obs, was, is) -> {
+        if (track != null && is != null) {
+          registry.setTrackIncludedInProject(track, is);
+          trackTable.refresh();
+        }
+      });
+      return prop;
+    });
+    includedCol.setCellFactory(CheckBoxTableCell.forTableColumn(includedCol));
+
+    TableColumn<SampleTrack, String> nameCol = new TableColumn<>("Sample");
+    nameCol.setPrefWidth(160);
+    nameCol.setCellValueFactory(cell -> new SimpleStringProperty(
+        cell.getValue() != null ? cell.getValue().getDisplayName() : ""));
+    nameCol.setCellFactory(col -> new TableCell<>() {
+      @Override
+      protected void updateItem(String item, boolean empty) {
+        super.updateItem(item, empty);
+        if (empty || item == null) {
+          setText(null);
+          setOpacity(1);
+          return;
+        }
+        setText(item);
+        SampleTrack track = getTableRow() != null ? getTableRow().getItem() : null;
+        setOpacity(track != null && !track.isIncludedInProject() ? 0.45 : 1.0);
+      }
+    });
+
+    TableColumn<SampleTrack, String> groupsCol = new TableColumn<>("Groups");
+    groupsCol.setPrefWidth(120);
+    groupsCol.setCellValueFactory(cell -> new SimpleStringProperty(groupSummary(cell.getValue())));
+
+    trackTable.getColumns().add(includedCol);
+    trackTable.getColumns().add(nameCol);
+    trackTable.getColumns().add(groupsCol);
+
+    for (String field : metadataFields) {
+      TableColumn<SampleTrack, Double> metaCol = new TableColumn<>(field);
+      metaCol.setPrefWidth(90);
+      metaCol.setEditable(true);
+      final String fieldName = field;
+      metaCol.setCellValueFactory(cell -> {
+        SampleTrack track = cell.getValue();
+        Double value = track != null ? track.getMetadataValue(fieldName) : null;
+        return new SimpleObjectProperty<>(value);
+      });
+      metaCol.setCellFactory(TextFieldTableCell.forTableColumn(new DoubleStringConverter()));
+      metaCol.setOnEditCommit(event -> {
+        SampleTrack track = event.getRowValue();
+        if (track == null) {
+          return;
+        }
+        registry.setTrackMetadata(track, fieldName, event.getNewValue());
+        statusLabel.setText("Set " + fieldName + " on “" + track.getDisplayName() + "”.");
+      });
+      trackTable.getColumns().add(metaCol);
+    }
+  }
+
+  private static String groupSummary(SampleTrack track) {
+    if (track == null || !track.hasGroup()) {
+      return "";
+    }
+    SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+    StringBuilder sb = new StringBuilder();
+    for (int groupId : track.getGroupIds()) {
+      SampleGroup group = registry.getSampleGroup(groupId);
+      if (group == null) {
+        continue;
+      }
+      if (sb.length() > 0) {
+        sb.append(", ");
+      }
+      sb.append(group.getName());
+    }
+    return sb.toString();
+  }
+
+  private void syncMetadataFieldsFromRegistry() {
+    LinkedHashSet<String> names = new LinkedHashSet<>(metadataFields);
+    names.addAll(registry.getMetadataFieldNames());
+    metadataFields.setAll(names);
+    filterFieldCombo.getItems().setAll(metadataFields);
+    if (!metadataFields.isEmpty() && filterFieldCombo.getSelectionModel().getSelectedItem() == null) {
+      filterFieldCombo.getSelectionModel().select(0);
+    }
+  }
+
+  private void promptAddMetadataField() {
+    Stage dialog = new Stage(StageStyle.UTILITY);
+    dialog.initModality(Modality.WINDOW_MODAL);
+    dialog.initOwner(stage);
+    dialog.setTitle("Add metadata field");
+
+    TextField nameField = new TextField();
+    nameField.setPromptText("e.g. purity");
+    nameField.getStyleClass().add("filter-field");
+
+    final boolean[] ok = {false};
+    Button cancel = secondaryButton("Cancel");
+    cancel.setCancelButton(true);
+    cancel.setOnAction(e -> dialog.close());
+    Button create = secondaryButton("Add");
+    create.setDefaultButton(true);
+    create.setOnAction(e -> {
+      ok[0] = true;
+      dialog.close();
+    });
+    Region spacer = new Region();
+    HBox.setHgrow(spacer, Priority.ALWAYS);
+    VBox root = new VBox(10,
+        new Label("Field name") {{ getStyleClass().add("section-header"); }},
+        nameField,
+        new HBox(8, spacer, cancel, create));
+    root.setPadding(new Insets(14));
+    root.getStyleClass().addAll("root-pane", "dialog-surface", "filter-panel");
+    Scene scene = new Scene(root, 320, 140);
+    applyTheme(scene);
+    scene.setFill(AppTheme.chrome().panel());
+    dialog.setScene(scene);
+    AppDialog.focusWhenShown(dialog, nameField, true);
+    dialog.showAndWait();
+    if (!ok[0]) {
+      return;
+    }
+    String name = nameField.getText() == null ? "" : nameField.getText().trim();
+    if (name.isEmpty()) {
+      return;
+    }
+    if (!metadataFields.contains(name)) {
+      metadataFields.add(name);
+    }
+    registry.notifyMetadataColumnsChanged();
+    syncMetadataFieldsFromRegistry();
+    rebuildTrackTableColumns();
+    refreshTrackList();
+    statusLabel.setText("Added metadata field \"" + name + "\".");
+  }
+
+  private void selectMatchingMetadata() {
+    String field = filterFieldCombo.getSelectionModel().getSelectedItem();
+    MetaOp op = filterOpCombo.getSelectionModel().getSelectedItem();
+    String raw = filterValueField.getText() == null ? "" : filterValueField.getText().trim();
+    if (field == null || field.isBlank() || op == null || raw.isEmpty()) {
+      statusLabel.setText("Choose a metadata field, operator, and numeric value.");
+      return;
+    }
+    double threshold;
+    try {
+      threshold = Double.parseDouble(raw);
+    } catch (NumberFormatException e) {
+      statusLabel.setText("Filter value must be numeric.");
+      return;
+    }
+    syncingSelection = true;
+    try {
+      trackTable.getSelectionModel().clearSelection();
+      int matched = 0;
+      for (int i = 0; i < trackItems.size(); i++) {
+        SampleTrack track = trackItems.get(i);
+        Double value = track != null ? track.getMetadataValue(field) : null;
+        if (value == null) {
+          continue;
+        }
+        boolean hit = switch (op) {
+          case LT -> value < threshold;
+          case LE -> value <= threshold;
+          case GT -> value > threshold;
+          case GE -> value >= threshold;
+          case EQ -> value.doubleValue() == threshold;
+        };
+        if (hit) {
+          trackTable.getSelectionModel().select(i);
+          matched++;
+        }
+      }
+      preferMemberSelection = false;
+      statusLabel.setText("Selected " + matched + " sample(s) where " + field + " " + op + " " + raw + ".");
+    } finally {
+      syncingSelection = false;
+    }
+    updateTagCheckStates();
+  }
+
+  private void setSelectedIncluded(boolean included) {
+    List<SampleTrack> selected = selectedTracks();
+    if (selected.isEmpty()) {
+      statusLabel.setText("Select one or more samples first.");
+      return;
+    }
+    registry.setTracksIncludedInProject(selected, included);
+    trackTable.refresh();
+    statusLabel.setText((included ? "Included " : "Excluded ")
+        + selected.size() + " sample(s).");
+  }
+
+  private void removeSelectedTracks() {
+    List<SampleTrack> selected = selectedTracks();
+    if (selected.isEmpty()) {
+      statusLabel.setText("Select one or more samples to remove.");
+      return;
+    }
+    if (!AppDialog.confirm(
+        stage,
+        "Remove samples?",
+        "Permanently remove " + selected.size() + " sample track(s) from the project?",
+        "This cannot be undone (re-open files to restore).")) {
+      return;
+    }
+    List<SampleTrack> ordered = new ArrayList<>(selected);
+    ordered.sort(Comparator.comparingInt(registry::getTrackIndex).reversed());
+    int removed = 0;
+    for (SampleTrack track : ordered) {
+      int index = registry.getTrackIndex(track);
+      if (index >= 0) {
+        SampleDataManager.removeSample(index);
+        removed++;
+      }
+    }
+    statusLabel.setText("Removed " + removed + " sample track(s).");
+    refreshAll(preserveSelection());
   }
 
   private VBox buildTagsPane() {
@@ -480,6 +817,7 @@ public final class SampleOrganizationWindow {
 
   private void refreshAll(Integer selectGroupId) {
     pendingSelectGroupId = selectGroupId;
+    syncMetadataFieldsFromRegistry();
     refreshGroups();
     refreshTrackList();
     refreshMembers();
@@ -559,10 +897,10 @@ public final class SampleOrganizationWindow {
     String filter = trackFilterField.getText() == null
         ? ""
         : trackFilterField.getText().trim().toLowerCase(Locale.ROOT);
-    // Don't restore All-tracks selection while the user is working in Members.
+    // Don't restore Samples selection while the user is working in Members.
     List<SampleTrack> selected = preferMemberSelection
         ? List.of()
-        : new ArrayList<>(trackList.getSelectionModel().getSelectedItems());
+        : new ArrayList<>(trackTable.getSelectionModel().getSelectedItems());
     trackItems.clear();
     for (SampleTrack track : registry.getSampleTracks()) {
       if (track == null) {
@@ -581,11 +919,11 @@ public final class SampleOrganizationWindow {
     }
     syncingSelection = true;
     try {
-      trackList.getSelectionModel().clearSelection();
+      trackTable.getSelectionModel().clearSelection();
       for (SampleTrack track : selected) {
         int index = trackItems.indexOf(track);
         if (index >= 0) {
-          trackList.getSelectionModel().select(index);
+          trackTable.getSelectionModel().select(index);
         }
       }
     } finally {
@@ -595,9 +933,9 @@ public final class SampleOrganizationWindow {
   }
 
   private void onTrackListSelectionChanged() {
-    if (!trackList.getSelectionModel().getSelectedItems().isEmpty()) {
+    if (!trackTable.getSelectionModel().getSelectedItems().isEmpty()) {
       preferMemberSelection = false;
-      clearOtherListSelection(memberList);
+      clearMemberSelection();
     }
     updateTagCheckStates();
   }
@@ -605,18 +943,30 @@ public final class SampleOrganizationWindow {
   private void onMemberListSelectionChanged() {
     if (!memberList.getSelectionModel().getSelectedItems().isEmpty()) {
       preferMemberSelection = true;
-      clearOtherListSelection(trackList);
+      clearTrackTableSelection();
     }
     updateTagCheckStates();
   }
 
-  private void clearOtherListSelection(ListView<SampleTrack> other) {
-    if (syncingSelection || other.getSelectionModel().getSelectedItems().isEmpty()) {
+  private void clearMemberSelection() {
+    if (syncingSelection || memberList.getSelectionModel().getSelectedItems().isEmpty()) {
       return;
     }
     syncingSelection = true;
     try {
-      other.getSelectionModel().clearSelection();
+      memberList.getSelectionModel().clearSelection();
+    } finally {
+      syncingSelection = false;
+    }
+  }
+
+  private void clearTrackTableSelection() {
+    if (syncingSelection || trackTable.getSelectionModel().getSelectedItems().isEmpty()) {
+      return;
+    }
+    syncingSelection = true;
+    try {
+      trackTable.getSelectionModel().clearSelection();
     } finally {
       syncingSelection = false;
     }
@@ -679,7 +1029,7 @@ public final class SampleOrganizationWindow {
   }
 
   private List<SampleTrack> selectedTracks() {
-    return new ArrayList<>(trackList.getSelectionModel().getSelectedItems());
+    return new ArrayList<>(trackTable.getSelectionModel().getSelectedItems());
   }
 
   private void applyTagToSelectedTracks(SampleTag tag, boolean wantOn) {
@@ -724,25 +1074,44 @@ public final class SampleOrganizationWindow {
   }
 
   private void refreshTrackCells() {
-    trackList.refresh();
+    trackTable.refresh();
     memberList.refresh();
   }
 
-  /** Soft refresh when tags/groups change — keep the selected sample(s). */
+  /** Soft refresh when tags/groups/metadata change — keep the selected sample(s). */
   private void onSampleGroupsRevision() {
     Integer groupId = preserveSelection();
     boolean wasPreferMembers = preferMemberSelection;
     List<SampleTrack> memberKeep =
         new ArrayList<>(memberList.getSelectionModel().getSelectedItems());
     List<SampleTrack> trackKeep =
-        new ArrayList<>(trackList.getSelectionModel().getSelectedItems());
+        new ArrayList<>(trackTable.getSelectionModel().getSelectedItems());
+    syncMetadataFieldsFromRegistry();
+    rebuildTrackTableColumns();
     refreshAll(groupId);
     preferMemberSelection = wasPreferMembers;
     restoreListSelection(memberList, memberItems, memberKeep);
     if (!wasPreferMembers) {
-      restoreListSelection(trackList, trackItems, trackKeep);
+      restoreTableSelection(trackKeep);
     }
     updateTagCheckStates();
+  }
+
+  private void restoreTableSelection(List<SampleTrack> keep) {
+    if (keep == null || keep.isEmpty()) {
+      return;
+    }
+    syncingSelection = true;
+    try {
+      for (SampleTrack track : keep) {
+        int index = trackItems.indexOf(track);
+        if (index >= 0) {
+          trackTable.getSelectionModel().select(index);
+        }
+      }
+    } finally {
+      syncingSelection = false;
+    }
   }
 
   private void restoreListSelection(
@@ -915,6 +1284,19 @@ public final class SampleOrganizationWindow {
     }
     statusLabel.setText("Removed " + members.size() + " track(s) from \"" + selected.getName() + "\".");
     refreshAll(selected.getId());
+  }
+
+  private void runMapSamples() {
+    SampleMapper.RemapResult result = SampleMapper.remapAll(registry);
+    refreshTrackList();
+    ProjectSessionState.get().markDirty();
+    GenomicCanvas.update.set(!GenomicCanvas.update.get());
+    statusLabel.setText(
+        "Map samples: merged " + result.merged()
+            + ", removed " + result.removedEmptyTracks() + " empty track(s)"
+            + (result.unresolved() > 0
+                ? ", " + result.unresolved() + " possible unresolved peer(s)."
+                : "."));
   }
 
   private static Label sectionLabel(String text) {

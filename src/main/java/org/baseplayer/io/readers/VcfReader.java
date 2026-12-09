@@ -156,12 +156,26 @@ public class VcfReader implements AutoCloseable {
         return hasTbiOrCsiIndex;
     }
 
+    /** Sibling {@code .tbi}/{@code .csi} check without opening the VCF. */
+    public static boolean hasSiblingIndex(Path vcfPath) {
+        if (vcfPath == null) {
+            return false;
+        }
+        return findSiblingIndex(vcfPath, ".tbi") != null
+            || findSiblingIndex(vcfPath, ".csi") != null;
+    }
+
     public VCFHeader getHeader() {
         return header;
     }
 
     public List<String> getSampleNames() {
         return sampleNames;
+    }
+
+    /** True when the VCF has no sample columns (site-only / segment files). */
+    public boolean isSiteOnlySamples() {
+        return siteOnlySamples;
     }
 
     /** Immutable ##INFO definitions from the header (ID-sorted). */
@@ -595,7 +609,16 @@ public class VcfReader implements AutoCloseable {
             Consumer<VcfStructuralVariant> svConsumer,
             long chromosomeLength) throws IOException {
         long end = chromosomeLength > 0 ? chromosomeLength : Integer.MAX_VALUE;
-        visitOverlappingVariants(chromosome, 1, end, ctx -> {
+        visitRegionVariants(chromosome, 1, end, snvConsumer, svConsumer);
+    }
+
+    /**
+     * Parse overlapping records one-by-one without buffering the region into lists.
+     */
+    public void visitRegionVariants(String chromosome, long start, long end,
+            Consumer<VcfSnvIndel> snvConsumer,
+            Consumer<VcfStructuralVariant> svConsumer) throws IOException {
+        visitOverlappingVariants(chromosome, start, end, ctx -> {
             if (isStructuralVariant(ctx)) {
                 if (svConsumer != null) {
                     svConsumer.accept(parseStructuralVariant(ctx, classifyStructuralVariant(ctx)));
@@ -609,11 +632,7 @@ public class VcfReader implements AutoCloseable {
     public List<VcfStructuralVariant> queryStructuralVariants(String chromosome, long start, long end) 
             throws IOException {
         List<VcfStructuralVariant> variants = new ArrayList<>();
-        visitOverlappingVariants(chromosome, start, end, ctx -> {
-            if (isStructuralVariant(ctx)) {
-                variants.add(parseStructuralVariant(ctx, classifyStructuralVariant(ctx)));
-            }
-        });
+        visitRegionVariants(chromosome, start, end, null, variants::add);
         return variants;
     }
 
@@ -621,13 +640,7 @@ public class VcfReader implements AutoCloseable {
             throws IOException {
         List<VcfSnvIndel> snvs = new ArrayList<>();
         List<VcfStructuralVariant> svs = new ArrayList<>();
-        visitOverlappingVariants(chromosome, start, end, ctx -> {
-            if (isStructuralVariant(ctx)) {
-                svs.add(parseStructuralVariant(ctx, classifyStructuralVariant(ctx)));
-            } else {
-                snvs.add(parseSnvIndel(ctx, classifySnvIndel(ctx)));
-            }
-        });
+        visitRegionVariants(chromosome, start, end, snvs::add, svs::add);
         Map<String, Object> result = new HashMap<>();
         result.put("snvs", snvs);
         result.put("svs", svs);

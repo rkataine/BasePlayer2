@@ -2,9 +2,15 @@ package org.baseplayer.project;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.baseplayer.io.UserPreferences;
+import org.baseplayer.services.LoadingManager;
 import org.baseplayer.services.ThreadRunner;
+
+import javafx.application.Platform;
 
 /**
  * Save/load orchestration for the live {@link ProjectDocument} SSOT.
@@ -18,6 +24,7 @@ public final class ProjectService {
   /**
    * Sync volatile runtime into the live document, then return a deep copy for IO.
    * Prefer mutating the live document directly; this sync is the save-time safety net.
+   * Call on the FX thread.
    */
   public static ProjectDocument snapshotForSave(Path projectFile) {
     SessionDocumentSync.syncAll(projectFile);
@@ -44,7 +51,9 @@ public final class ProjectService {
   }
 
   /**
-   * Snapshot on the FX thread, then write JSON + variant cache in the background.
+   * Register the loading popup immediately, then snapshot on FX and write JSON +
+   * caches in the background. (Previously snapshot ran before submit, so large
+   * projects sat with no UI feedback for seconds.)
    */
   public static void saveAsync(Path projectFile, Runnable onSuccess, java.util.function.Consumer<Exception> onError) {
     if (projectFile == null) {
@@ -54,32 +63,40 @@ public final class ProjectService {
       return;
     }
 
-    ProjectDocument doc;
-    try {
-      doc = snapshotForSave(projectFile);
-    } catch (Exception e) {
-      if (onError != null) {
-        onError.accept(e);
-      }
-      return;
-    }
-
-    final ProjectDocument snapshot = doc;
-    final Exception[] writeError = new Exception[1];
+    final Exception[] error = new Exception[1];
     ThreadRunner.get().submit("Saving project…",
         () -> {
+          LoadingManager loading = LoadingManager.get();
+          loading.setProgress(0.05);
+          loading.setDetailMessage("Preparing project…");
+          ProjectDocument snapshot;
+          try {
+            snapshot = snapshotForSaveOnFx(projectFile);
+          } catch (Exception e) {
+            error[0] = e;
+            return null;
+          }
+          if (snapshot == null) {
+            error[0] = new IOException("Session snapshot failed");
+            return null;
+          }
+
+          loading.setProgress(0.35);
+          loading.setDetailMessage("Writing project…");
           try {
             writeDocumentAndCache(snapshot, projectFile);
-            return Boolean.TRUE;
+            loading.clearDetail();
+            loading.setProgress(1.0);
+            return snapshot;
           } catch (Exception e) {
-            writeError[0] = e;
+            error[0] = e;
             return null;
           }
         },
-        ok -> {
-          if (ok == null || writeError[0] != null) {
-            Exception err = writeError[0] != null
-                ? writeError[0]
+        snapshot -> {
+          if (snapshot == null || error[0] != null) {
+            Exception err = error[0] != null
+                ? error[0]
                 : new IOException("Session save failed");
             if (onError != null) {
               onError.accept(err);
@@ -93,6 +110,32 @@ public final class ProjectService {
             onSuccess.run();
           }
         });
+  }
+
+  /** Run {@link #snapshotForSave} on the FX thread (required for divider / UI sync). */
+  private static ProjectDocument snapshotForSaveOnFx(Path projectFile) throws Exception {
+    if (Platform.isFxApplicationThread()) {
+      return snapshotForSave(projectFile);
+    }
+    AtomicReference<ProjectDocument> ref = new AtomicReference<>();
+    AtomicReference<Exception> err = new AtomicReference<>();
+    CountDownLatch latch = new CountDownLatch(1);
+    Platform.runLater(() -> {
+      try {
+        ref.set(snapshotForSave(projectFile));
+      } catch (Exception e) {
+        err.set(e);
+      } finally {
+        latch.countDown();
+      }
+    });
+    if (!latch.await(120, TimeUnit.SECONDS)) {
+      throw new IOException("Timed out preparing project snapshot");
+    }
+    if (err.get() != null) {
+      throw err.get();
+    }
+    return ref.get();
   }
 
   /**

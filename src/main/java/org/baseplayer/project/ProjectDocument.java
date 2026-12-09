@@ -40,6 +40,12 @@ public class ProjectDocument {
    * built-in name cues only.
    */
   public String somaticTumorNamePattern = "";
+  /**
+   * Optional normal/parental-name pattern for somatic 2-column VCFs (e.g. {@code BG}
+   * when parentals are named {@code BG_…}). Same {@code *} wildcard rules as the
+   * sample filter. Empty = use tumor pattern / built-in cues only.
+   */
+  public String somaticNormalNamePattern = "";
 
   public GenomeSpec genome = new GenomeSpec();
   /**
@@ -349,6 +355,13 @@ public class ProjectDocument {
     public List<String> tags = new ArrayList<>();
     /** How companion BigWigs share the row: {@code OVERLAY} or {@code STACK}. */
     public String signalLayout;
+    /**
+     * When false, track is loaded but omitted from drawing/analysis.
+     * Null on load means included (legacy projects).
+     */
+    public Boolean includedInProject;
+    /** Numeric sample annotations (e.g. purity); empty / null = none. */
+    public Map<String, Double> metadata = new LinkedHashMap<>();
     public List<SampleFileSpec> samples = new ArrayList<>();
   }
 

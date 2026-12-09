@@ -599,8 +599,9 @@ final class AnalysisBatchActions {
     /**
      * On-demand allele-CN calling from the Inheritance tab's Allele CN pattern. Emits
      * allele-CN TABLE files per child track (ASCAT path), isolated per sample group.
-     * {@link CalcScope#LOADED} walks the cached chromosomes; {@link CalcScope#ALL_CHROMS}
-     * loads every reference chromosome (cache reuse, else temporary list) and writes once.
+     * {@link CalcScope#LOADED} walks chromosomes present in the live VCF cache;
+     * {@link CalcScope#ALL_CHROMS} walks every reference chromosome. Both scopes
+     * genotype-stream each chromosome for calling (never the gene-annotated cache).
      */
     private void calculateAlleleCn(CalcScope scope) {
         InheritanceCallingPanel panel = activeInheritancePanel();
@@ -630,14 +631,38 @@ final class AnalysisBatchActions {
             }
             chromosomes = List.copyOf(ctx.referenceChromosomeOrder());
         } else {
+            // Live cache — Analysis Manager's sourceVariantLists can still name the
+            // first chromosome after a main-view switch to another chrom.
+            List<VcfManager.CachedChromosomeVariants> sources = ctx.cachedVariantSources();
+            ctx.sourceVariantLists = sources;
             List<String> names = new ArrayList<>();
-            if (ctx.sourceVariantLists != null) {
-                for (VcfManager.CachedChromosomeVariants cached : ctx.sourceVariantLists) {
-                    names.add(cached.chromosome());
-                    loaded.put(cached.chromosome(), cached.variants());
+            for (VcfManager.CachedChromosomeVariants cached : sources) {
+                if (cached == null || cached.chromosome() == null || cached.variants() == null) {
+                    continue;
+                }
+                names.add(cached.chromosome());
+                loaded.put(cached.chromosome(), cached.variants());
+            }
+            // Ensure the chromosome currently on screen is included even if the
+            // preferred-order walk missed an alias key.
+            if (vcf != null) {
+                String active = vcf.getLastLoadedChromosome();
+                VariantList activeList = active != null ? vcf.getCachedVariants(active) : null;
+                if (active != null && activeList != null && !activeList.isEmpty()
+                        && !loaded.containsKey(active)) {
+                    // Match whatever key findCached already resolved.
+                    String key = activeList.getChromosome() != null && !activeList.getChromosome().isBlank()
+                        ? activeList.getChromosome()
+                        : active;
+                    if (!loaded.containsKey(key)) {
+                        names.add(key);
+                        loaded.put(key, activeList);
+                    }
                 }
             }
             chromosomes = names;
+            System.err.println("[AlleleCN] LOADED chromosomes=" + chromosomes);
+            System.err.flush();
         }
         if (chromosomes.isEmpty()) {
             showAlleleCnInfo(scope == CalcScope.ALL_CHROMS
@@ -697,19 +722,38 @@ final class AnalysisBatchActions {
             if (Thread.currentThread().isInterrupted()) {
                 return null;
             }
-            // Stream genotypes only (no gene annotate, not cached). Keep AlleleCnIntervals.
-            VariantList variants = scope == CalcScope.ALL_CHROMS
-                ? ctx.vcfManager.prepareChromosomeForAlleleCnCalling(
-                    chrom, filterSnapshot, warnings).list()
-                : loaded.get(chrom);
+            // Always genotype-stream for allele CN (do not use the gene-annotated
+            // cache). Effect retention drops intergenic parental hets — LOADED used
+            // to read that cache and could emit 0 intervals on later chromosomes.
+            VariantList variants = ctx.vcfManager.prepareChromosomeForAlleleCnCalling(
+                chrom, filterSnapshot, warnings).list();
             for (int pool = 0; pool < hetPools.size(); pool++) {
                 step++;
                 if (variants == null || variants.isEmpty() || variants.getFirst() == null) {
+                    System.err.println(
+                        "[AlleleCN] skip chrom=" + chrom
+                            + " pool=" + (pool + 1) + "/" + hetPools.size()
+                            + " reason=empty genotype stream"
+                            + (loaded.containsKey(chrom)
+                                ? " (annotated cache had "
+                                    + (loaded.get(chrom) != null ? loaded.get(chrom).size() : 0)
+                                    + " nodes)"
+                                : ""));
+                    System.err.flush();
                     progress.beginChrom(step, chrom, 0);
                     progress.finishChrom();
                     continue;
                 }
                 progress.beginChrom(step, chrom, variants.size());
+                System.err.println(
+                    "[AlleleCN] calculate chrom=" + chrom
+                        + " pool=" + (pool + 1) + "/" + hetPools.size()
+                        + " nodes=" + variants.size()
+                        + " gapBp=" + gapBp
+                        + " hetTracks=" + hetPools.get(pool).size()
+                        + " childTracks=" + homPools.get(pool).size()
+                        + " source=genotype-stream");
+                System.err.flush();
                 List<AlleleCnInterval> built = AlleleCnRegionBuilder.buildIntervals(
                     chrom,
                     variants.getFirst(),

@@ -217,7 +217,7 @@ public final class GroupStatExcelExport {
   }
 
   /**
-   * Merged gene×event rows: {@code n_signal} = sample count, {@code samples} = semicolon list.
+   * Merged gene×event rows: {@code Sample count} = sample count, {@code Samples} = semicolon list.
    * When genotype export is on, AA / BB / other labels become separate merged rows
    * (not one row per sample). Event types (Gain / Loss / LOH) are already separate
    * annotation rows from annotate.
@@ -266,7 +266,7 @@ public final class GroupStatExcelExport {
     return out;
   }
 
-  /** One Excel row: locus + value columns + n_signal + semicolon samples + direction [+ genotype]. */
+  /** One Excel row: locus + value columns + Sample count + semicolon Samples + Event type [+ Genotype]. */
   private static List<String> mergedAnnotationCells(
       GroupStatResult annotation,
       GroupStatResult.Row row,

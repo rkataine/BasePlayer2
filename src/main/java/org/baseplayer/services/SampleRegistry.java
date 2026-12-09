@@ -1242,11 +1242,11 @@ public class SampleRegistry extends TrackViewportRegistry {
     }
 
     /**
-     * Ungrouped tracks stay in the project. Grouped tracks stay if they belong to
-     * at least one included group; tracks that only sit in excluded groups are out.
+     * Track-level exclude wins first. Otherwise ungrouped tracks stay in the
+     * project; grouped tracks stay if they belong to at least one included group.
      */
     public boolean isTrackIncludedInProject(SampleTrack track) {
-        if (track == null) {
+        if (track == null || !track.isIncludedInProject()) {
             return false;
         }
         if (!track.hasGroup()) {
@@ -1258,6 +1258,104 @@ public class SampleRegistry extends TrackViewportRegistry {
             }
         }
         return false;
+    }
+
+    public void setTrackIncludedInProject(SampleTrack track, boolean included) {
+        if (track == null || track.isIncludedInProject() == included) {
+            return;
+        }
+        track.setIncludedInProject(included);
+        ProjectSessionState.get().markDirty();
+        onGroupInclusionChanged();
+    }
+
+    public void setTracksIncludedInProject(Iterable<SampleTrack> tracks, boolean included) {
+        if (tracks == null) {
+            return;
+        }
+        boolean changed = false;
+        for (SampleTrack track : tracks) {
+            if (track == null || track.isIncludedInProject() == included) {
+                continue;
+            }
+            track.setIncludedInProject(included);
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+        ProjectSessionState.get().markDirty();
+        onGroupInclusionChanged();
+    }
+
+    /** Ordered union of numeric metadata field names across all tracks. */
+    public List<String> getMetadataFieldNames() {
+        LinkedHashSet<String> names = new LinkedHashSet<>();
+        for (SampleTrack track : sampleTracks) {
+            if (track == null) {
+                continue;
+            }
+            names.addAll(track.getMetadata().keySet());
+        }
+        return new ArrayList<>(names);
+    }
+
+    /**
+     * Set or clear a numeric metadata field on one track.
+     *
+     * @param value {@code null} removes the field
+     */
+    public void setTrackMetadata(SampleTrack track, String field, Double value) {
+        if (track == null || field == null || field.isBlank()) {
+            return;
+        }
+        Double previous = track.getMetadataValue(field);
+        if (value == null) {
+            if (previous == null) {
+                return;
+            }
+            track.setMetadataValue(field, null);
+        } else if (previous != null && previous.doubleValue() == value.doubleValue()) {
+            return;
+        } else {
+            track.setMetadataValue(field, value);
+        }
+        ProjectSessionState.get().markDirty();
+        bumpSampleGroupsRevision();
+    }
+
+    /** Notify listeners that metadata columns may have changed (e.g. Add field). */
+    public void notifyMetadataColumnsChanged() {
+        bumpSampleGroupsRevision();
+    }
+
+    /**
+     * Merge numeric fields onto a track (overwrite keys present in {@code values}).
+     *
+     * @return true if any value changed
+     */
+    public boolean mergeTrackMetadata(SampleTrack track, Map<String, Double> values) {
+        if (track == null || values == null || values.isEmpty()) {
+            return false;
+        }
+        boolean changed = false;
+        for (Map.Entry<String, Double> entry : values.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
+                continue;
+            }
+            String key = entry.getKey().trim();
+            Double previous = track.getMetadataValue(key);
+            if (previous != null && previous.doubleValue() == entry.getValue().doubleValue()) {
+                continue;
+            }
+            track.setMetadataValue(key, entry.getValue());
+            changed = true;
+        }
+        if (changed) {
+            ProjectSessionState.get().markDirty();
+            bumpSampleGroupsRevision();
+        }
+        return changed;
     }
 
     /** Sample tracks currently included in the project (drawing + analysis). */

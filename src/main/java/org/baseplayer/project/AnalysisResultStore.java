@@ -13,8 +13,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.baseplayer.analysis.AnalysisMode;
@@ -27,7 +29,9 @@ import org.baseplayer.analysis.signal.SignalChannel;
 import org.baseplayer.analysis.signal.SignalValueThresholds;
 import org.baseplayer.analysis.signal.SignalValueType;
 import org.baseplayer.io.table.MappedTableColumnRole;
+import org.baseplayer.samples.Sample;
 import org.baseplayer.samples.SampleTrack;
+import org.baseplayer.services.LoadingManager;
 import org.baseplayer.services.SampleRegistry;
 import org.baseplayer.services.ServiceRegistry;
 
@@ -161,8 +165,12 @@ public final class AnalysisResultStore {
     }
     boolean any = false;
     SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+    Map<String, SampleTrack> tracksByName = buildTrackNameIndex(registry);
     AnalysisSession session = AnalysisSession.get();
     String previous = session.getActiveSignalDatasetId();
+    LoadingManager loading = LoadingManager.get();
+    int total = Math.max(1, index.artifacts.size());
+    int step = 0;
 
     for (AnalysisArtifactSpec art : index.artifacts) {
       if (art == null || art.fileName == null) {
@@ -175,11 +183,14 @@ public final class AnalysisResultStore {
         }
         continue;
       }
+      step++;
+      loading.setProgress(step, total);
+      loading.setDetailMessage("Installing analysis cache: " + art.fileName);
       try {
         if ("signal".equals(art.kind)) {
-          any |= installSignalBlob(file, art.datasetId, session, registry);
+          any |= installSignalBlob(file, art.datasetId, session, tracksByName);
         } else if ("mutation".equals(art.kind)) {
-          any |= installMutationBlob(file, session, registry);
+          any |= installMutationBlob(file, session, tracksByName);
         }
       } catch (Exception e) {
         boolean deleted = false;
@@ -198,6 +209,7 @@ public final class AnalysisResultStore {
         }
       }
     }
+    loading.clearDetail();
     if (previous != null) {
       session.setActiveSignalDatasetId(previous);
     } else if (!session.signalSliceIds().isEmpty()) {
@@ -251,7 +263,7 @@ public final class AnalysisResultStore {
       Path file,
       String datasetId,
       AnalysisSession session,
-      SampleRegistry registry) throws IOException {
+      Map<String, SampleTrack> tracksByName) throws IOException {
     try (InputStream raw = new BufferedInputStream(Files.newInputStream(file));
          ZstdInputStream zstd = new ZstdInputStream(raw);
          DataInputStream in = new DataInputStream(zstd)) {
@@ -272,9 +284,9 @@ public final class AnalysisResultStore {
 
       GroupStatResult annotation = readNullableResult(in);
       GroupStatResult de = readNullableResult(in);
-      FeatureValueMatrix matrix = readNullableMatrix(in, registry);
-      FeatureValueBundle bundle = readNullableBundle(in, registry);
-      SamplePatternEngine.Result pattern = readNullablePattern(in, registry);
+      FeatureValueMatrix matrix = readNullableMatrix(in, tracksByName);
+      FeatureValueBundle bundle = readNullableBundle(in, tracksByName);
+      SamplePatternEngine.Result pattern = readNullablePattern(in, tracksByName);
 
       FeatureValueMatrix annotateMatrix = matrix;
       if (annotateMatrix == null && bundle != null) {
@@ -299,7 +311,7 @@ public final class AnalysisResultStore {
   }
 
   private static boolean installMutationBlob(
-      Path file, AnalysisSession session, SampleRegistry registry) throws IOException {
+      Path file, AnalysisSession session, Map<String, SampleTrack> tracksByName) throws IOException {
     try (InputStream raw = new BufferedInputStream(Files.newInputStream(file));
          ZstdInputStream zstd = new ZstdInputStream(raw);
          DataInputStream in = new DataInputStream(zstd)) {
@@ -310,7 +322,7 @@ public final class AnalysisResultStore {
       }
       AnalysisMode mode = AnalysisMode.fromPersisted(readString(in));
       GroupStatResult result = readNullableResult(in);
-      FeatureValueMatrix matrix = readNullableMatrix(in, registry);
+      FeatureValueMatrix matrix = readNullableMatrix(in, tracksByName);
       if (result == null && matrix == null) {
         return false;
       }
@@ -506,8 +518,8 @@ public final class AnalysisResultStore {
     }
   }
 
-  private static FeatureValueMatrix readNullableMatrix(DataInputStream in, SampleRegistry registry)
-      throws IOException {
+  private static FeatureValueMatrix readNullableMatrix(
+      DataInputStream in, Map<String, SampleTrack> tracksByName) throws IOException {
     if (!in.readBoolean()) {
       return null;
     }
@@ -530,7 +542,7 @@ public final class AnalysisResultStore {
       for (int c = 0; c < cellCount; c++) {
         String trackName = readString(in);
         double value = in.readDouble();
-        SampleTrack track = resolveTrack(registry, trackName);
+        SampleTrack track = resolveTrack(tracksByName, trackName);
         if (track != null && Double.isFinite(value)) {
           matrix.put(unitId, track, value);
         }
@@ -551,15 +563,15 @@ public final class AnalysisResultStore {
     }
   }
 
-  private static FeatureValueBundle readNullableBundle(DataInputStream in, SampleRegistry registry)
-      throws IOException {
+  private static FeatureValueBundle readNullableBundle(
+      DataInputStream in, Map<String, SampleTrack> tracksByName) throws IOException {
     if (!in.readBoolean()) {
       return null;
     }
     List<SignalChannel> channels = readChannels(in);
     FeatureValueBundle bundle = new FeatureValueBundle(channels);
     for (SignalChannel ch : channels) {
-      FeatureValueMatrix m = readNullableMatrix(in, registry);
+      FeatureValueMatrix m = readNullableMatrix(in, tracksByName);
       if (m == null) {
         continue;
       }
@@ -613,14 +625,14 @@ public final class AnalysisResultStore {
   }
 
   private static SamplePatternEngine.Result readNullablePattern(
-      DataInputStream in, SampleRegistry registry) throws IOException {
+      DataInputStream in, Map<String, SampleTrack> tracksByName) throws IOException {
     if (!in.readBoolean()) {
       return null;
     }
     int trackCount = in.readInt();
     List<SampleTrack> tracks = new ArrayList<>(Math.max(0, trackCount));
     for (int i = 0; i < trackCount; i++) {
-      SampleTrack track = resolveTrack(registry, readString(in));
+      SampleTrack track = resolveTrack(tracksByName, readString(in));
       if (track != null) {
         tracks.add(track);
       }
@@ -738,11 +750,43 @@ public final class AnalysisResultStore {
     return out;
   }
 
-  private static SampleTrack resolveTrack(SampleRegistry registry, String name) {
-    if (registry == null || name == null || name.isBlank()) {
+  /**
+   * One-shot index for analysis-cache rematch. Keys are {@link SampleRegistry#normalizeNameKey}
+   * lowercased — same identity as {@link SampleRegistry#findTrackMatchingName}.
+   */
+  static Map<String, SampleTrack> buildTrackNameIndex(SampleRegistry registry) {
+    Map<String, SampleTrack> index = new HashMap<>();
+    if (registry == null) {
+      return index;
+    }
+    for (SampleTrack track : registry.getSampleTracks()) {
+      if (track == null) {
+        continue;
+      }
+      putTrackName(index, track.getDisplayName(), track);
+      putTrackName(index, track.getName(), track);
+      for (Sample sample : track.getSamples()) {
+        if (sample != null) {
+          putTrackName(index, sample.getName(), track);
+        }
+      }
+    }
+    return index;
+  }
+
+  private static void putTrackName(Map<String, SampleTrack> index, String name, SampleTrack track) {
+    String key = SampleRegistry.normalizeNameKey(name).toLowerCase(Locale.ROOT);
+    if (!key.isEmpty()) {
+      index.putIfAbsent(key, track);
+    }
+  }
+
+  private static SampleTrack resolveTrack(Map<String, SampleTrack> tracksByName, String name) {
+    if (tracksByName == null || tracksByName.isEmpty() || name == null || name.isBlank()) {
       return null;
     }
-    return registry.findTrackMatchingName(name);
+    String key = SampleRegistry.normalizeNameKey(name).toLowerCase(Locale.ROOT);
+    return key.isEmpty() ? null : tracksByName.get(key);
   }
 
   private static void removeStale(Path dir, List<String> keepNames) throws IOException {

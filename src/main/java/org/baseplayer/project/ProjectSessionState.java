@@ -230,6 +230,20 @@ public final class ProjectSessionState {
     }
   }
 
+  /** Normal/parental-name pattern ({@code *} wildcards); empty when unset. */
+  public String getSomaticNormalNamePattern() {
+    String pattern = getDocument().somaticNormalNamePattern;
+    return pattern != null ? pattern : "";
+  }
+
+  public void setSomaticNormalNamePattern(String pattern) {
+    String next = pattern != null ? pattern.trim() : "";
+    if (!Objects.equals(getDocument().somaticNormalNamePattern, next)) {
+      getDocument().somaticNormalNamePattern = next;
+      markDirty();
+    }
+  }
+
   /**
    * Whether the live session has anything worth saving (samples, VCFs, or user feature tracks).
    * Built-in default tracks (phyloP / gnomAD) do not count.

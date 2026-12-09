@@ -269,8 +269,12 @@ public class VariantLoader {
         if (vcfSampleNames.size() != 2) {
             return;
         }
-        String pattern = org.baseplayer.project.ProjectSessionState.get().getSomaticTumorNamePattern();
-        String tumor = guessTumorFromNames(vcfSampleNames.get(0), vcfSampleNames.get(1), pattern);
+        var session = org.baseplayer.project.ProjectSessionState.get();
+        String tumor = guessTumorFromNames(
+            vcfSampleNames.get(0),
+            vcfSampleNames.get(1),
+            session.getSomaticTumorNamePattern(),
+            session.getSomaticNormalNamePattern());
         if (tumor != null) {
             for (String sample : vcfSampleNames) {
                 if (!sample.equals(tumor)) {
@@ -283,16 +287,26 @@ public class VariantLoader {
 
     /**
      * Pick the tumor column from names alone. Prefers the project tumor-name pattern
-     * (same {@code *} wildcard rules as the sample filter), then built-in cues
+     * (same {@code *} wildcard rules as the sample filter), then a unique normal-name
+     * pattern match (other column = tumor), then built-in cues
      * ({@code tumor}/{@code tk} vs {@code normal}/{@code nk}). Null when ambiguous.
      */
     public static String guessTumorFromNames(String sample1, String sample2, String tumorPattern) {
+        return guessTumorFromNames(sample1, sample2, tumorPattern, null);
+    }
+
+    public static String guessTumorFromNames(
+            String sample1, String sample2, String tumorPattern, String normalPattern) {
         if (sample1 == null || sample2 == null || sample1.isBlank() || sample2.isBlank()) {
             return null;
         }
-        String fromPattern = tumorFromCustomPattern(sample1, sample2, tumorPattern);
-        if (fromPattern != null) {
-            return fromPattern;
+        String fromTumorPattern = tumorFromCustomPattern(sample1, sample2, tumorPattern);
+        if (fromTumorPattern != null) {
+            return fromTumorPattern;
+        }
+        String fromNormalPattern = tumorFromNormalPattern(sample1, sample2, normalPattern);
+        if (fromNormalPattern != null) {
+            return fromNormalPattern;
         }
 
         String sample1Lower = sample1.toLowerCase();
@@ -341,6 +355,25 @@ public class VariantLoader {
         }
         if (m2 && !m1) {
             return sample2;
+        }
+        return null;
+    }
+
+    /**
+     * Exactly one column matches the normal/parental pattern → the other column
+     * is tumor (e.g. pattern {@code BG} with columns {@code BG_ALE4_4} / {@code ALE8_S18}).
+     */
+    public static String tumorFromNormalPattern(String sample1, String sample2, String normalPattern) {
+        if (normalPattern == null || normalPattern.isBlank()) {
+            return null;
+        }
+        boolean m1 = nameMatchesTumorPattern(sample1, normalPattern);
+        boolean m2 = nameMatchesTumorPattern(sample2, normalPattern);
+        if (m1 && !m2) {
+            return sample2;
+        }
+        if (m2 && !m1) {
+            return sample1;
         }
         return null;
     }
@@ -475,157 +508,26 @@ public class VariantLoader {
     }
 
     public VariantNode streamChromosomeVariantsToList(String chromosome, VariantList target,
-            VariantNode startCursor, java.util.function.BiConsumer<Integer, Integer> onProgress, long chromosomeLength) throws IOException {
-        return streamChromosomeVariantsToList(chromosome, target, startCursor, onProgress, null, chromosomeLength);
-        }
+            VariantNode startCursor, java.util.function.BiConsumer<Integer, Integer> onProgress,
+            long chromosomeLength) throws IOException {
+        return streamChromosomeVariantsToList(
+            chromosome, target, startCursor, onProgress, null, chromosomeLength);
+    }
 
-        /**
-         * Stream variants for a chromosome directly into {@code target}, applying load-time filters.
-         *
-         * @param startCursor hint node to begin scanning from (null = scan from head)
-         * @param onProgress optional callback called with (currentCount, totalSamples)
-         * @param loadFilter optional load-time filter snapshot (null = no load-time filtering)
-         * @return the last inserted/updated node – pass it as startCursor for the next VCF
-         */
-        public VariantNode streamChromosomeVariantsToList(String chromosome, VariantList target,
+    /**
+     * Stream variants for a chromosome directly into {@code target}, applying load-time filters.
+     *
+     * @param startCursor hint node to begin scanning from (null = scan from head)
+     * @param onProgress optional callback called with (currentCount, totalSamples)
+     * @param loadFilter optional load-time filter snapshot (null = no load-time filtering)
+     * @return the last inserted/updated node – pass it as startCursor for the next VCF
+     */
+    public VariantNode streamChromosomeVariantsToList(String chromosome, VariantList target,
             VariantNode startCursor, java.util.function.BiConsumer<Integer, Integer> onProgress,
             VariantFilter loadFilter, long chromosomeLength) throws IOException {
-        beginFormatPersistKeys(loadFilter);
-        VariantNode[] cursor = {startCursor};
-        int[] svProcessed = {0};
-        java.util.Set<Integer> samplesWithVariants = new java.util.HashSet<>();
-        int[] variantCount = {0};  // Count all variants processed for real-time progress feedback
-        int[] lastProgressCount = {0};
-        int[] maxTrackRankSeen = {0};
-        // Use per-VCF mapped sample count so progress is independent of UI filter/visibility state.
-        int totalSamples = Math.max(1, getMappedSampleCount());
-        java.util.Map<Integer, Integer> progressRankByTrackIndex = new java.util.HashMap<>();
-        int rank = 1;
-        for (Integer trackIndex : new java.util.TreeSet<>(vcfSampleToTrackIndex.values())) {
-            progressRankByTrackIndex.put(trackIndex, rank++);
-        }
-
-        if (onProgress != null) {
-            onProgress.accept(0, totalSamples);
-        }
-        
-
-        vcfReader.iterateChromosomeVariants(chromosome,
-            snv -> {
-                observeType(snv.getType());
-                double siteQual = snv.getQuality();
-                List<String> alts = snv.getAlt();
-                for (int altIdx = 0; altIdx < alts.size(); altIdx++) {
-                    String alt = alts.get(altIdx);
-                    for (Map.Entry<String, Integer> entry : vcfSampleToTrackIndex.entrySet()) {
-                        VariantNode.SampleCall call = getSampleCallForAllele(
-                            snv, entry.getKey(), entry.getValue(), alt, altIdx + 1);
-                        if (call != null) {
-                            if (!passesLoadFilter(loadFilter, snv.getType(), siteQual, call, -1)) {
-                                continue;
-                            }
-                            int trackIdx = entry.getValue();
-                            cursor[0] = target.addVariantWithCursor(cursor[0], snv.getPosition(),
-                                snv.getRef(), alt, snv.getType(), call);
-                            applyRecordMeta(
-                                cursor[0], snv.getId(), snv.getFilters(), snv.getInfo(), loadFilter);
-                            if (siteQual >= 0 && cursor[0].siteQuality < 0) cursor[0].siteQuality = siteQual;
-                            variantCount[0]++;
-                            
-                            // Update highest mapped track rank seen for continuous progress
-                            Integer mappedRank = progressRankByTrackIndex.get(trackIdx);
-                            if (mappedRank != null && mappedRank > maxTrackRankSeen[0]) {
-                                maxTrackRankSeen[0] = mappedRank;
-                            }
-                            
-                            // Track unique samples and report progress frequently for UI feedback
-                            if (samplesWithVariants.add(trackIdx)) {
-                                int count = samplesWithVariants.size();
-                                if (onProgress != null) {
-                                // Report every sample, or at least every 10 samples for large datasets
-                                if (totalSamples <= 100 || count == 1 || count % 10 == 0 || count == totalSamples) {
-                                    onProgress.accept(count, totalSamples);
-                                    lastProgressCount[0] = count;
-                                }
-                                }
-                            }
-                            // Also report progress based on track scanning for continuous activity
-                            else if (onProgress != null && variantCount[0] % 50 == 0) {
-                                int progressValue = Math.min(maxTrackRankSeen[0], totalSamples);
-                                if (progressValue > lastProgressCount[0]) {
-                                    onProgress.accept(progressValue, totalSamples);
-                                    lastProgressCount[0] = progressValue;
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            sv -> {
-                // FACETS tiles the whole genome with copy-neutral segments that share
-                // SNP-bin edges across samples — skip those; keep somatic gain/loss only.
-                if (VariantTypeVisuals.isCnv(sv.getType()) && !VariantTypeVisuals.isCnvEvent(sv.getType())) {
-                    return;
-                }
-                observeType(sv.getType());
-                svProcessed[0]++;
-                
-                List<String> alts = sv.getAlt();
-                double siteQual = sv.getQuality();
-                for (int altIdx = 0; altIdx < alts.size(); altIdx++) {
-                    String alt = alts.get(altIdx);
-                    for (Map.Entry<String, Integer> entry : vcfSampleToTrackIndex.entrySet()) {
-                        VariantNode.SampleCall call = getSampleCallForAllele(
-                            sv, entry.getKey(), entry.getValue(), alt, altIdx + 1);
-                        if (call != null) {
-                            if (!passesLoadFilter(loadFilter, sv.getType(), siteQual, call, svLengthBp(sv))) {
-                                continue;
-                            }
-                            int trackIdx = entry.getValue();
-                            cursor[0] = target.addVariantWithCursor(cursor[0], sv.getPosition(),
-                                sv.getRef(), alt, sv.getType(), call);
-                            applySvFields(cursor[0], sv, alt, loadFilter);
-                            if (siteQual >= 0 && cursor[0].siteQuality < 0) cursor[0].siteQuality = siteQual;
-                            variantCount[0]++;
-                            
-                            // Update highest mapped track rank seen for continuous progress
-                            Integer mappedRank = progressRankByTrackIndex.get(trackIdx);
-                            if (mappedRank != null && mappedRank > maxTrackRankSeen[0]) {
-                                maxTrackRankSeen[0] = mappedRank;
-                            }
-                            
-                            // Track unique samples and report progress frequently for UI feedback
-                            if (samplesWithVariants.add(trackIdx)) {
-                                int count = samplesWithVariants.size();
-                                if (onProgress != null) {
-                                // Report every sample, or at least every 10 samples for large datasets
-                                if (totalSamples <= 100 || count == 1 || count % 10 == 0 || count == totalSamples) {
-                                    onProgress.accept(count, totalSamples);
-                                    lastProgressCount[0] = count;
-                                }
-                                }
-                            }
-                            // Also report progress based on track scanning for continuous activity
-                            else if (onProgress != null && variantCount[0] % 50 == 0) {
-                                int progressValue = Math.min(maxTrackRankSeen[0], totalSamples);
-                                if (progressValue > lastProgressCount[0]) {
-                                    onProgress.accept(progressValue, totalSamples);
-                                    lastProgressCount[0] = progressValue;
-                                }
-                            }
-                        } else {
-                            // System.err.println("[VariantLoader.streamChromosomeVariantsToList]     Skipped (getSampleCallForAllele returned null)");
-                        }
-                    }
-                }
-            },
-            chromosomeLength
-        );
-        
-        if (onProgress != null && lastProgressCount[0] < totalSamples) {
-            onProgress.accept(totalSamples, totalSamples);
-        }
-        return cursor[0];
+        long end = chromosomeLength > 0 ? chromosomeLength : Integer.MAX_VALUE;
+        return streamRegionVariantsToList(
+            chromosome, 1, end, target, startCursor, onProgress, loadFilter);
     }
 
     /**
@@ -756,9 +658,11 @@ public class VariantLoader {
             VariantList target, VariantNode startCursor,
             java.util.function.BiConsumer<Integer, Integer> onProgress,
             VariantFilter loadFilter) throws IOException {
+        if (vcfReader == null) {
+            throw new IOException("No VCF reader bound for region stream");
+        }
         beginFormatPersistKeys(loadFilter);
         VariantNode[] cursor = {startCursor};
-        int[] svProcessed = {0};
         java.util.Set<Integer> samplesWithVariants = new java.util.HashSet<>();
         int[] variantCount = {0};
         int[] lastProgressCount = {0};
@@ -773,22 +677,9 @@ public class VariantLoader {
         if (onProgress != null) {
             onProgress.accept(0, totalSamples);
         }
-        
-        // Query region using VCF index for efficient seeking
-        Map<String, Object> regionVariants = vcfReader.queryAllVariants(chromosome, start, end);
-        if (regionVariants == null) {
-            // No variants in region
-            if (onProgress != null && lastProgressCount[0] < totalSamples) {
-                onProgress.accept(totalSamples, totalSamples);
-            }
-            return cursor[0];
-        }
-        
-        // Process SNVs/Indels
-        @SuppressWarnings("unchecked")
-        List<VcfSnvIndel> snvs = (List<VcfSnvIndel>) regionVariants.get("snvs");
-        if (snvs != null) {
-            for (VcfSnvIndel snv : snvs) {
+
+        vcfReader.visitRegionVariants(chromosome, start, end,
+            snv -> {
                 observeType(snv.getType());
                 double siteQual = snv.getQuality();
                 List<String> alts = snv.getAlt();
@@ -797,54 +688,39 @@ public class VariantLoader {
                     for (Map.Entry<String, Integer> entry : vcfSampleToTrackIndex.entrySet()) {
                         VariantNode.SampleCall call = getSampleCallForAllele(
                             snv, entry.getKey(), entry.getValue(), alt, altIdx + 1);
-                        if (call != null) {
-                            if (!passesLoadFilter(loadFilter, snv.getType(), siteQual, call, -1)) {
-                                continue;
-                            }
-                            int trackIdx = entry.getValue();
-                            cursor[0] = target.addVariantWithCursor(cursor[0], snv.getPosition(),
-                                snv.getRef(), alt, snv.getType(), call);
-                            applyRecordMeta(
-                                cursor[0], snv.getId(), snv.getFilters(), snv.getInfo(), loadFilter);
-                            if (siteQual >= 0 && cursor[0].siteQuality < 0) cursor[0].siteQuality = siteQual;
-                            variantCount[0]++;
-                            
-                            Integer mappedRank = progressRankByTrackIndex.get(trackIdx);
-                            if (mappedRank != null && mappedRank > maxTrackRankSeen[0]) {
-                                maxTrackRankSeen[0] = mappedRank;
-                            }
-                            
-                            if (samplesWithVariants.add(trackIdx)) {
-                                int count = samplesWithVariants.size();
-                                if (onProgress != null) {
-                                if (totalSamples <= 100 || count == 1 || count % 10 == 0 || count == totalSamples) {
-                                    onProgress.accept(count, totalSamples);
-                                    lastProgressCount[0] = count;
-                                }
-                                }
-                            } else if (onProgress != null && variantCount[0] % 50 == 0) {
-                                int progressValue = Math.min(maxTrackRankSeen[0], totalSamples);
-                                if (progressValue > lastProgressCount[0]) {
-                                    onProgress.accept(progressValue, totalSamples);
-                                    lastProgressCount[0] = progressValue;
-                                }
-                            }
+                        if (call == null) {
+                            continue;
                         }
+                        if (!passesLoadFilter(loadFilter, snv.getType(), siteQual, call, -1)) {
+                            continue;
+                        }
+                        int trackIdx = entry.getValue();
+                        cursor[0] = target.addVariantWithCursor(cursor[0], snv.getPosition(),
+                            snv.getRef(), alt, snv.getType(), call);
+                        applyRecordMeta(
+                            cursor[0], snv.getId(), snv.getFilters(), snv.getInfo(), loadFilter);
+                        if (siteQual >= 0 && cursor[0].siteQuality < 0) {
+                            cursor[0].siteQuality = siteQual;
+                        }
+                        noteStreamProgress(
+                            trackIdx,
+                            progressRankByTrackIndex,
+                            samplesWithVariants,
+                            variantCount,
+                            lastProgressCount,
+                            maxTrackRankSeen,
+                            totalSamples,
+                            onProgress);
                     }
                 }
-            }
-        }
-        
-        // Process structural variants
-        @SuppressWarnings("unchecked")
-        List<VcfStructuralVariant> svs = (List<VcfStructuralVariant>) regionVariants.get("svs");
-        if (svs != null) {
-            for (VcfStructuralVariant sv : svs) {
+            },
+            sv -> {
+                // FACETS tiles the whole genome with copy-neutral segments that share
+                // SNP-bin edges across samples — skip those; keep somatic gain/loss only.
                 if (VariantTypeVisuals.isCnv(sv.getType()) && !VariantTypeVisuals.isCnvEvent(sv.getType())) {
-                    continue;
+                    return;
                 }
                 observeType(sv.getType());
-                svProcessed[0]++;
                 List<String> alts = sv.getAlt();
                 double siteQual = sv.getQuality();
                 for (int altIdx = 0; altIdx < alts.size(); altIdx++) {
@@ -852,47 +728,68 @@ public class VariantLoader {
                     for (Map.Entry<String, Integer> entry : vcfSampleToTrackIndex.entrySet()) {
                         VariantNode.SampleCall call = getSampleCallForAllele(
                             sv, entry.getKey(), entry.getValue(), alt, altIdx + 1);
-                        if (call != null) {
-                            if (!passesLoadFilter(loadFilter, sv.getType(), siteQual, call, svLengthBp(sv))) {
-                                continue;
-                            }
-                            int trackIdx = entry.getValue();
-                            cursor[0] = target.addVariantWithCursor(cursor[0], sv.getPosition(),
-                                sv.getRef(), alt, sv.getType(), call);
-                            applySvFields(cursor[0], sv, alt, loadFilter);
-                            if (siteQual >= 0 && cursor[0].siteQuality < 0) cursor[0].siteQuality = siteQual;
-                            variantCount[0]++;
-                            
-                            Integer mappedRank = progressRankByTrackIndex.get(trackIdx);
-                            if (mappedRank != null && mappedRank > maxTrackRankSeen[0]) {
-                                maxTrackRankSeen[0] = mappedRank;
-                            }
-                            
-                            if (samplesWithVariants.add(trackIdx)) {
-                                int count = samplesWithVariants.size();
-                                if (onProgress != null) {
-                                if (totalSamples <= 100 || count == 1 || count % 10 == 0 || count == totalSamples) {
-                                    onProgress.accept(count, totalSamples);
-                                    lastProgressCount[0] = count;
-                                }
-                                }
-                            } else if (onProgress != null && variantCount[0] % 50 == 0) {
-                                int progressValue = Math.min(maxTrackRankSeen[0], totalSamples);
-                                if (progressValue > lastProgressCount[0]) {
-                                    onProgress.accept(progressValue, totalSamples);
-                                    lastProgressCount[0] = progressValue;
-                                }
-                            }
+                        if (call == null) {
+                            continue;
                         }
+                        if (!passesLoadFilter(loadFilter, sv.getType(), siteQual, call, svLengthBp(sv))) {
+                            continue;
+                        }
+                        int trackIdx = entry.getValue();
+                        cursor[0] = target.addVariantWithCursor(cursor[0], sv.getPosition(),
+                            sv.getRef(), alt, sv.getType(), call);
+                        applySvFields(cursor[0], sv, alt, loadFilter);
+                        if (siteQual >= 0 && cursor[0].siteQuality < 0) {
+                            cursor[0].siteQuality = siteQual;
+                        }
+                        noteStreamProgress(
+                            trackIdx,
+                            progressRankByTrackIndex,
+                            samplesWithVariants,
+                            variantCount,
+                            lastProgressCount,
+                            maxTrackRankSeen,
+                            totalSamples,
+                            onProgress);
                     }
                 }
-            }
-        }
-        
+            });
+
         if (onProgress != null && lastProgressCount[0] < totalSamples) {
             onProgress.accept(totalSamples, totalSamples);
         }
         return cursor[0];
+    }
+
+    private static void noteStreamProgress(
+            int trackIdx,
+            java.util.Map<Integer, Integer> progressRankByTrackIndex,
+            java.util.Set<Integer> samplesWithVariants,
+            int[] variantCount,
+            int[] lastProgressCount,
+            int[] maxTrackRankSeen,
+            int totalSamples,
+            java.util.function.BiConsumer<Integer, Integer> onProgress) {
+        variantCount[0]++;
+        Integer mappedRank = progressRankByTrackIndex.get(trackIdx);
+        if (mappedRank != null && mappedRank > maxTrackRankSeen[0]) {
+            maxTrackRankSeen[0] = mappedRank;
+        }
+        if (onProgress == null) {
+            return;
+        }
+        if (samplesWithVariants.add(trackIdx)) {
+            int count = samplesWithVariants.size();
+            if (totalSamples <= 100 || count == 1 || count % 10 == 0 || count == totalSamples) {
+                onProgress.accept(count, totalSamples);
+                lastProgressCount[0] = count;
+            }
+        } else if (variantCount[0] % 50 == 0) {
+            int progressValue = Math.min(maxTrackRankSeen[0], totalSamples);
+            if (progressValue > lastProgressCount[0]) {
+                onProgress.accept(progressValue, totalSamples);
+                lastProgressCount[0] = progressValue;
+            }
+        }
     }
 
     /** Copy SV span, mate coordinates, and site INFO onto the just-inserted node. */

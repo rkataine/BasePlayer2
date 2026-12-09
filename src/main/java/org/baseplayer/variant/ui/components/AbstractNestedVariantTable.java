@@ -18,6 +18,7 @@ import java.util.function.Supplier;
 
 import org.baseplayer.annotation.AnnotationData;
 import org.baseplayer.annotation.CosmicCensusEntry;
+import org.baseplayer.annotation.GeneSetIndex;
 import org.baseplayer.components.sidebars.SampleGroupDialog;
 import org.baseplayer.draw.GenomicCanvas;
 import org.baseplayer.genome.gene.GeneLocation;
@@ -678,6 +679,14 @@ public abstract class AbstractNestedVariantTable {
             if (effect != null) {
                 appendToken(sb, effect.displayName());
                 appendToken(sb, effect.name());
+            }
+            if (ann.geneName() != null) {
+                GeneSetIndex.appendSearchTokens(ann.geneName(), sb);
+            }
+        }
+        if (displayGenes != null) {
+            for (String gene : displayGenes) {
+                GeneSetIndex.appendSearchTokens(gene, sb);
             }
         }
 

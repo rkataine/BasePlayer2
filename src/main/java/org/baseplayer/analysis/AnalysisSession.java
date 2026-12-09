@@ -88,15 +88,22 @@ public final class AnalysisSession {
 
   /**
    * When allele-CN annotation is present, sample/master canvases paint Gain/Loss/LOH
-   * only where a kept gene×event locus overlaps (Sample Comparison + type filters).
-   * Volatile snapshot rebuilt with {@link #rebuildAlleleCnPaintKeepSet()}.
+   * only where a kept gene×event locus overlaps for that sample (Sample Comparison +
+   * type filters). Volatile snapshot rebuilt with {@link #rebuildAlleleCnPaintKeepSet()}.
    */
   private volatile boolean alleleCnPaintGateActive;
   private volatile List<AlleleCnPaintLocus> alleleCnPaintKeepLoci = List.of();
 
-  /** Gene×event locus retained in the filtered annotation (canvas paint gate). */
+  /**
+   * Gene×event locus retained in the filtered annotation (canvas paint gate).
+   * {@code presentTracks} are samples with that event at the gene (bundle presence).
+   */
   public record AlleleCnPaintLocus(
-      String chromKey, long start1Based, long end1Based, AlleleCnEvent event) {}
+      String chromKey,
+      long start1Based,
+      long end1Based,
+      AlleleCnEvent event,
+      Set<SampleTrack> presentTracks) {}
 
   private AnalysisSession() {}
 
@@ -678,7 +685,7 @@ public final class AnalysisSession {
 
   public synchronized void setSignalComparison(SignalComparisonSettings settings) {
     this.signalComparison = settings != null ? settings.copy() : new SignalComparisonSettings();
-    filteredAnnotationResult = applySignalSampleComparison(annotationResult);
+    filteredAnnotationResult = applyAnnotationViewFilters(annotationResult);
     rebuildAlleleCnPaintKeepSet();
     // Group results must be re-Run; clear stale comparison rows for Signal.
     results.remove(AnalysisMode.SIGNAL);
@@ -816,30 +823,39 @@ public final class AnalysisSession {
 
   /**
    * Allele-CN paint classifier for sample/master canvases: applies Sample Comparison
-   * and event-type filters via the kept annotation loci.
+   * and event-type filters via the kept annotation loci for {@code track}.
    * <ul>
    *   <li>{@link AlleleCnEvent#NONE} — true diploid; always paints</li>
-   *   <li>GAIN/LOSS/LOH — paint when kept</li>
+   *   <li>GAIN/LOSS/LOH — paint when kept for this sample</li>
    *   <li>{@code null} — gated out; do not paint (never recolor as diploid)</li>
    * </ul>
    */
   public AlleleCnEvent alleleCnEventForPaint(
-      String chromosome, long start1Based, long end1Based, Double minorCn, Double majorCn) {
+      SampleTrack track,
+      String chromosome,
+      long start1Based,
+      long end1Based,
+      Double minorCn,
+      Double majorCn) {
     AlleleCnEvent event = AlleleCnEvent.fromAlleleCn(minorCn, majorCn);
     if (event == AlleleCnEvent.NONE) {
       return AlleleCnEvent.NONE;
     }
-    return alleleCnEventVisibleInView(chromosome, start1Based, end1Based, event)
+    return alleleCnEventVisibleInView(track, chromosome, start1Based, end1Based, event)
         ? event
         : null;
   }
 
   /**
-   * True when a Gain/Loss/LOH segment may paint (overlaps a kept gene×event locus, or
-   * the paint gate is inactive).
+   * True when a Gain/Loss/LOH segment may paint on {@code track} (overlaps a kept
+   * gene×event locus where this sample is present, or the paint gate is inactive).
    */
   public boolean alleleCnEventVisibleInView(
-      String chromosome, long start1Based, long end1Based, AlleleCnEvent event) {
+      SampleTrack track,
+      String chromosome,
+      long start1Based,
+      long end1Based,
+      AlleleCnEvent event) {
     if (event == null || event == AlleleCnEvent.NONE) {
       return true;
     }
@@ -866,7 +882,13 @@ public final class AnalysisSession {
       if (loc.end1Based() < start || loc.start1Based() > end) {
         continue;
       }
-      return true;
+      Set<SampleTrack> present = loc.presentTracks();
+      if (present == null || present.isEmpty()) {
+        continue;
+      }
+      if (track != null && present.contains(track)) {
+        return true;
+      }
     }
     return false;
   }
@@ -887,16 +909,22 @@ public final class AnalysisSession {
 
   /**
    * Rebuild canvas keep-set from the filtered allele-CN annotation.
-   * Inactive when not allele-CN or no annotation rows.
+   * Inactive when not allele-CN or no raw annotation. Empty filtered rows keep the
+   * gate active with an empty keep-set (hide all Gain/Loss/LOH).
    */
   private void rebuildAlleleCnPaintKeepSet() {
-    GroupStatResult ann =
-        filteredAnnotationResult != null ? filteredAnnotationResult : annotationResult;
     boolean alleleCn = signalSpec != null
         && signalSpec.hasChannels()
         && SignalChannels.isAlleleCnOnly(signalSpec.getChannels());
-    if (!alleleCn || ann == null || ann.rows() == null || ann.rows().isEmpty()) {
+    if (!alleleCn || annotationResult == null || annotationResult.rows() == null) {
       clearAlleleCnPaintKeepSet();
+      return;
+    }
+    GroupStatResult ann =
+        filteredAnnotationResult != null ? filteredAnnotationResult : annotationResult;
+    if (ann.rows() == null || ann.rows().isEmpty()) {
+      alleleCnPaintGateActive = true;
+      alleleCnPaintKeepLoci = List.of();
       return;
     }
     List<AlleleCnPaintLocus> kept = new ArrayList<>();
@@ -919,10 +947,51 @@ public final class AnalysisSession {
         start = end;
         end = tmp;
       }
-      kept.add(new AlleleCnPaintLocus(chromKey, start, end, event));
+      Set<SampleTrack> present = presentTracksForPaintRow(row, event);
+      if (present.isEmpty()) {
+        continue;
+      }
+      kept.add(new AlleleCnPaintLocus(chromKey, start, end, event, present));
     }
     alleleCnPaintGateActive = true;
     alleleCnPaintKeepLoci = List.copyOf(kept);
+  }
+
+  /** Samples with this gene×event in the Signal bundle (same presence as comparison). */
+  private Set<SampleTrack> presentTracksForPaintRow(
+      GroupStatResult.Row row, AlleleCnEvent event) {
+    if (signalBundle == null || signalSpec == null || !signalSpec.hasChannels()) {
+      return Set.of();
+    }
+    SignalEventDirection dir = switch (event) {
+      case GAIN -> SignalEventDirection.GAIN;
+      case LOSS -> SignalEventDirection.LOSS;
+      case LOH -> SignalEventDirection.LOH;
+      case NONE -> SignalEventDirection.NONE;
+    };
+    if (dir == SignalEventDirection.NONE) {
+      return Set.of();
+    }
+    String locusId = SignalEventDirection.locusUnitId(
+        row.unitId() != null && !row.unitId().isBlank() ? row.unitId() : row.geneName());
+    if (locusId == null || locusId.isBlank()) {
+      return Set.of();
+    }
+    List<SignalChannel> channels = signalSpec.getChannels();
+    List<SampleTrack> roster = signalRoster(getSignalGrid());
+    if (roster.isEmpty()) {
+      roster = new ArrayList<>(signalBundle.tracks());
+    }
+    Set<SampleTrack> out = new HashSet<>();
+    for (SampleTrack track : roster) {
+      if (track == null) {
+        continue;
+      }
+      if (SignalEventDirection.fromBundleSample(signalBundle, channels, locusId, track) == dir) {
+        out.add(track);
+      }
+    }
+    return out.isEmpty() ? Set.of() : Set.copyOf(out);
   }
 
   private static AlleleCnEvent alleleCnEventFromDirection(String direction) {

@@ -1276,9 +1276,11 @@ public class TrackBodyCanvas extends GenomicCanvas {
     for (org.baseplayer.io.table.MappedTableRow row : rows) {
       // Sample Comparison / event-type gate: hide filtered Gain/Loss/LOH (null), never
       // recolor them as diploid green. True NONE still paints.
+      SampleTrack paintTrack = sample != null ? sample.getTrack() : null;
       if (alleleCn && row.hasAlleleCn()) {
         org.baseplayer.analysis.allelecn.AlleleCnEvent paintEvent =
             org.baseplayer.analysis.AnalysisSession.get().alleleCnEventForPaint(
+                paintTrack,
                 row.chromosome(),
                 row.start1Based(),
                 row.end1Based(),
@@ -1301,7 +1303,8 @@ public class TrackBodyCanvas extends GenomicCanvas {
       double frac = (value - dispMin) / (dispMax - dispMin);
       frac = Math.max(0, Math.min(1, frac));
       double valueY = top + usable * (1.0 - frac);
-      Color stroke = colorForMappedTableStep(row, value, midDisplay, alleleCn, hasValue);
+      Color stroke = colorForMappedTableStep(
+          paintTrack, row, value, midDisplay, alleleCn, hasValue);
       stroke = Color.color(stroke.getRed(), stroke.getGreen(), stroke.getBlue(), alpha);
 
       double x1 = x + ((Math.max(row.start1Based(), viewStart) - viewStart) / viewLen) * width;
@@ -1427,6 +1430,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
   }
 
   private static Color colorForMappedTableStep(
+      SampleTrack paintTrack,
       org.baseplayer.io.table.MappedTableRow row,
       double displayValue,
       double midDisplay,
@@ -1435,6 +1439,7 @@ public class TrackBodyCanvas extends GenomicCanvas {
     if (alleleCn && row.hasAlleleCn()) {
       org.baseplayer.analysis.allelecn.AlleleCnEvent event =
           org.baseplayer.analysis.AnalysisSession.get().alleleCnEventForPaint(
+              paintTrack,
               row.chromosome(),
               row.start1Based(),
               row.end1Based(),

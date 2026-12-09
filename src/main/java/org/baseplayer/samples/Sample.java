@@ -27,10 +27,14 @@ public class Sample implements Closeable {
     BAM, BED, VCF, AB1, BIGWIG, TABLE
   }
 
-  private final String name;
+  private String name;
   private final Path path;
   private final DataType dataType;
   private SampleTrack track;
+  /** Stem minus shared role suffix (study/disease prefix kept). */
+  private String sampleBase = "";
+  /** Shared file-role suffix such as {@code _somatic_PASS}, or empty. */
+  private String sharedSuffix = "";
 
   public boolean visible = true;
   public boolean overlay = false;
@@ -142,10 +146,34 @@ public class Sample implements Closeable {
   }
 
   public String getName() { return name; }
+
+  /** Update display/mapping name (e.g. after filename-parts analysis). */
+  public void setName(String name) {
+    if (name != null && !name.isBlank()) {
+      this.name = name;
+    }
+  }
+
   public Path getPath() { return path; }
   public DataType getDataType() { return dataType; }
   public SampleTrack getTrack() { return track; }
   void setTrack(SampleTrack track) { this.track = track; }
+
+  public String getSampleBase() {
+    return sampleBase != null && !sampleBase.isBlank() ? sampleBase : name;
+  }
+
+  public String getSharedSuffix() {
+    return sharedSuffix != null ? sharedSuffix : "";
+  }
+
+  public void setFileNameParts(String sampleBase, String sharedSuffix) {
+    this.sampleBase = sampleBase != null ? sampleBase : "";
+    this.sharedSuffix = sharedSuffix != null ? sharedSuffix : "";
+    if (!this.sampleBase.isBlank()) {
+      this.name = this.sampleBase;
+    }
+  }
 
   /**
    * Open the BAM/CRAM reader+index for interactive use (read piles).

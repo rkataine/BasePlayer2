@@ -4,11 +4,15 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import org.baseplayer.annotation.CosmicCensusEntry;
+import org.baseplayer.annotation.GeneSetEntry;
+import org.baseplayer.annotation.GeneSetIndex;
 import org.baseplayer.components.InfoPopup;
 import org.baseplayer.genome.ReferenceGenome;
 import org.baseplayer.samples.SampleTrack;
@@ -35,6 +39,7 @@ import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TitledPane;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.GridPane;
@@ -172,6 +177,12 @@ public final class VariantDetailsPanel {
     if (cosmic != null) {
       root.getChildren().add(new Separator());
       root.getChildren().add(sectionColumn("COSMIC Cancer Gene Census", buildCosmicGrid(cosmic)));
+    }
+
+    Node geneSets = buildGeneSetsSection(ann);
+    if (geneSets != null) {
+      root.getChildren().add(new Separator());
+      root.getChildren().add(sectionColumn("Pathways / complexes", geneSets));
     }
 
     Map<String, String> info = node.getInfoFields();
@@ -337,6 +348,81 @@ public final class VariantDetailsPanel {
       cr = addKv(cosmicGrid, cr, "Mutation types", cosmic.mutationTypes());
     }
     return cosmicGrid;
+  }
+
+  /**
+   * Capped pathway/complex membership for the annotated gene(s). Returns null when the
+   * optional GENE_SETS pack is absent or the gene has no hits.
+   */
+  private static Node buildGeneSetsSection(VariantAnnotation ann) {
+    if (ann == null || !GeneSetIndex.isAvailable()) {
+      return null;
+    }
+    Set<String> genes = new LinkedHashSet<>();
+    if (ann.geneName() != null && !ann.geneName().isBlank()) {
+      genes.add(ann.geneName());
+    }
+    if (ann.overlappingGenes() != null) {
+      for (String g : ann.overlappingGenes()) {
+        if (g != null && !g.isBlank()) {
+          genes.add(g);
+        }
+      }
+    }
+    if (genes.isEmpty()) {
+      return null;
+    }
+
+    VBox box = new VBox(8);
+    box.setAlignment(Pos.TOP_LEFT);
+
+    if (genes.size() >= 2) {
+      List<GeneSetIndex.SharedSetHit> shared = GeneSetIndex.sharedSets(genes, 2);
+      if (!shared.isEmpty()) {
+        Label sharedHeader = new Label("Shared among overlapping genes");
+        sharedHeader.getStyleClass().add("subsection-label");
+        box.getChildren().add(sharedHeader);
+        GridPane sharedGrid = kvGrid();
+        int sr = 0;
+        int limit = Math.min(6, shared.size());
+        for (int i = 0; i < limit; i++) {
+          GeneSetIndex.SharedSetHit hit = shared.get(i);
+          String kind = hit.set().isComplex() ? "Complex" : "Pathway";
+          sr = addKv(sharedGrid, sr, kind, hit.summary().replaceFirst("^(Complex|Pathway):\\s*", ""));
+        }
+        box.getChildren().add(sharedGrid);
+      }
+    }
+
+    for (String gene : genes) {
+      List<GeneSetEntry> capped = GeneSetIndex.cappedSetsForGene(gene, 4, 4);
+      if (capped.isEmpty()) {
+        continue;
+      }
+      Label geneHeader = new Label(genes.size() > 1 ? gene : "Membership");
+      geneHeader.getStyleClass().add("subsection-label");
+      box.getChildren().add(geneHeader);
+
+      FlowPane badges = new FlowPane(6, 6);
+      badges.setAlignment(Pos.CENTER_LEFT);
+      for (GeneSetEntry entry : capped) {
+        String prefix = entry.isComplex() ? "C · " : "P · ";
+        Label badge = new Label(prefix + entry.name());
+        badge.setWrapText(true);
+        badge.setMaxWidth(420);
+        badge.setStyle(
+            "-fx-background-color: rgba(42,157,143,0.18);"
+                + "-fx-background-radius: 4;"
+                + "-fx-padding: 2 6 2 6;");
+        String tip = entry.source() + " " + entry.id()
+            + " · " + entry.size() + " genes · " + entry.type();
+        Tooltip.install(badge, new Tooltip(tip));
+        badges.getChildren().add(badge);
+      }
+      box.getChildren().add(badges);
+    }
+
+    return box.getChildren().isEmpty() ? null : box;
   }
 
   private static Node buildSampleCard(VariantNode node, VariantNode.SampleCall call) {

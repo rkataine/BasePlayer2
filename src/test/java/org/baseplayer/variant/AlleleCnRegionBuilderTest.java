@@ -58,14 +58,53 @@ class AlleleCnRegionBuilderTest {
   }
 
   @Test
-  void tieYieldsUnknown() {
+  void countTiePrefersBbOverAa() {
     Map<Integer, List<SiteHit>> tie = new HashMap<>();
     tie.put(0, List.of(
         new SiteHit(10, ChildClass.HOM_AA),
         new SiteHit(20, ChildClass.HOM_BB)));
     assertEquals(
-        AlleleCnInterval.GT_UNKNOWN,
+        AlleleCnInterval.GT_BB,
         AlleleCnRegionBuilder.mergeCollectedSites("1", tie, 1000).get(0).genotype());
+  }
+
+  @Test
+  void countTiePrefersObservedGtOverMissingAa() {
+    // Same pattern as remaining chrom-III ?: HomAlt BB vs missing→AA at another POS.
+    Map<Integer, List<SiteHit>> byTrack = new HashMap<>();
+    byTrack.put(0, List.of(
+        new SiteHit(98984, ChildClass.HOM_BB, "T", "TTTTTC", "TTTTTC/TTTTTC"),
+        new SiteHit(104997, ChildClass.HOM_AA, "G", "GA", null)));
+    assertEquals(
+        AlleleCnInterval.GT_BB,
+        AlleleCnRegionBuilder.mergeCollectedSites("III", byTrack, 100_000).get(0).genotype());
+  }
+
+  @Test
+  void multiAllelicSamePositionDoesNotFakeTie() {
+    // Same POS, two ALT nodes: child HomAlt on one allele, missing on the other.
+    Map<Integer, List<SiteHit>> byTrack = new HashMap<>();
+    byTrack.put(0, List.of(
+        new SiteHit(179768, ChildClass.HOM_BB, "G", "GT", "GT/GT"),
+        new SiteHit(179768, ChildClass.HOM_AA, "G", "GTT", null)));
+    List<AlleleCnInterval> out =
+        AlleleCnRegionBuilder.mergeCollectedSites("III", byTrack, 1000);
+    assertEquals(1, out.size());
+    assertEquals(AlleleCnInterval.GT_BB, out.get(0).genotype());
+    assertEquals(179768, out.get(0).start1Based());
+    assertEquals(179768, out.get(0).end1Based());
+  }
+
+  @Test
+  void collapseSamePositionPrefersHetThenBb() {
+    List<SiteHit> collapsed = AlleleCnRegionBuilder.collapseSamePositionSites(List.of(
+        new SiteHit(10, ChildClass.HOM_AA, "A", "C", null),
+        new SiteHit(10, ChildClass.HOM_BB, "A", "G", "G/G"),
+        new SiteHit(20, ChildClass.HET, "T", "A", "0/1"),
+        new SiteHit(20, ChildClass.HOM_BB, "T", "C", "C/C")));
+    assertEquals(2, collapsed.size());
+    assertEquals(ChildClass.HOM_BB, collapsed.get(0).childClass());
+    assertEquals(ChildClass.HET, collapsed.get(1).childClass());
   }
 
   @Test

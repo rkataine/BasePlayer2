@@ -145,6 +145,7 @@ public final class AnnotationLoader {
       
       // Then load additional data in background
       CosmicGenes.load();
+      GeneSetIndex.load();
       loadNonManeTranscripts();
     });
     loadThread.setDaemon(true);

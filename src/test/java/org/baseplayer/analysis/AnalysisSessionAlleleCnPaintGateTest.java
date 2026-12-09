@@ -79,15 +79,18 @@ class AnalysisSessionAlleleCnPaintGateTest {
     // Overlapping diploid segment always paints as NONE.
     assertEquals(
         AlleleCnEvent.NONE,
-        session.alleleCnEventForPaint("chr1", 100, 200, 1.0, 1.0));
+        session.alleleCnEventForPaint(a, "chr1", 100, 200, 1.0, 1.0));
 
     // Both event loci paint before Sample Comparison.
     assertEquals(
         AlleleCnEvent.LOH,
-        session.alleleCnEventForPaint("chr1", 100, 200, 0.0, 2.0));
+        session.alleleCnEventForPaint(a, "chr1", 100, 200, 0.0, 2.0));
+    assertEquals(
+        AlleleCnEvent.LOH,
+        session.alleleCnEventForPaint(b, "chr1", 100, 200, 0.0, 2.0));
     assertEquals(
         AlleleCnEvent.GAIN,
-        session.alleleCnEventForPaint("chr1", 300, 400, 1.0, 2.0));
+        session.alleleCnEventForPaint(a, "chr1", 300, 400, 1.0, 2.0));
 
     SignalComparisonSettings settings = new SignalComparisonSettings();
     settings.setGeneLevel(true);
@@ -100,14 +103,104 @@ class AnalysisSessionAlleleCnPaintGateTest {
         AlleleCnEvent.LOH,
         session.alleleCnPaintKeepLociSnapshot().get(0).event());
 
-    // SHARED LOH still paints; SINGLE Gain gated out (null — hide, not green).
+    // SHARED LOH still paints for both present samples; SINGLE Gain gated out.
     assertEquals(
         AlleleCnEvent.LOH,
-        session.alleleCnEventForPaint("chr1", 100, 200, 0.0, 2.0));
-    assertNull(session.alleleCnEventForPaint("chr1", 300, 400, 1.0, 2.0));
+        session.alleleCnEventForPaint(a, "chr1", 100, 200, 0.0, 2.0));
+    assertEquals(
+        AlleleCnEvent.LOH,
+        session.alleleCnEventForPaint(b, "chr1", 100, 200, 0.0, 2.0));
+    assertNull(session.alleleCnEventForPaint(a, "chr1", 300, 400, 1.0, 2.0));
     assertFalse(
         session.alleleCnEventVisibleInView(
-            "chr1", 300, 400, AlleleCnEvent.GAIN));
+            a, "chr1", 300, 400, AlleleCnEvent.GAIN));
+  }
+
+  @Test
+  void emptyFilteredAnnotationKeepsGateActiveAndHidesEvents() {
+    SampleTrack a = new SampleTrack("A");
+    SampleTrack b = new SampleTrack("B");
+    List<SignalChannel> channels = List.of(minor(), major());
+    FeatureValueBundle bundle = new FeatureValueBundle(channels);
+
+    bundle.putLocus("SHARED", "chr1", 100, 200);
+    bundle.put("minor", "SHARED", a, 0.0);
+    bundle.put("major", "SHARED", a, 2.0);
+    bundle.put("minor", "SHARED", b, 0.0);
+    bundle.put("major", "SHARED", b, 2.0);
+
+    bundle.putLocus("SINGLE", "chr1", 300, 400);
+    bundle.put("minor", "SINGLE", a, 1.0);
+    bundle.put("major", "SINGLE", a, 2.0);
+
+    GroupStatResult annotated = SignalAnnotator.annotateBundle(
+        AnalysisMode.SIGNAL, bundle, channels, List.of(a, b), "test");
+
+    SignalSourceSpec spec = new SignalSourceSpec();
+    spec.setChannels(channels);
+    AnalysisSession session = AnalysisSession.get();
+    session.setSignalSpec(spec);
+    session.putAnnotation(AnalysisMode.SIGNAL, annotated, null, null, bundle);
+
+    // Impossible shared floor → every unit dropped from the table.
+    SignalComparisonSettings settings = new SignalComparisonSettings();
+    settings.setGeneLevel(true);
+    settings.setMinSharedSamples(3);
+    session.setSignalComparison(settings);
+
+    assertTrue(session.isAlleleCnPaintGateActive());
+    assertTrue(session.alleleCnPaintKeepLociSnapshot().isEmpty());
+    assertNull(session.alleleCnEventForPaint(a, "chr1", 100, 200, 0.0, 2.0));
+    assertNull(session.alleleCnEventForPaint(a, "chr1", 300, 400, 1.0, 2.0));
+    assertEquals(
+        AlleleCnEvent.NONE,
+        session.alleleCnEventForPaint(a, "chr1", 100, 200, 1.0, 1.0));
+  }
+
+  @Test
+  void paintGateRequiresSamplePresentForOverlappingKeptLocus() {
+    SampleTrack a = new SampleTrack("A");
+    SampleTrack b = new SampleTrack("B");
+    List<SignalChannel> channels = List.of(minor(), major());
+    FeatureValueBundle bundle = new FeatureValueBundle(channels);
+
+    // Shared artefact gene — LOH in both (dropped by maxShared=1).
+    bundle.putLocus("SHARED", "chr1", 100, 200);
+    bundle.put("minor", "SHARED", a, 0.0);
+    bundle.put("major", "SHARED", a, 2.0);
+    bundle.put("minor", "SHARED", b, 0.0);
+    bundle.put("major", "SHARED", b, 2.0);
+
+    // Private gene inside the artefact span — LOH in A only (kept).
+    bundle.putLocus("PRIVATE", "chr1", 140, 160);
+    bundle.put("minor", "PRIVATE", a, 0.0);
+    bundle.put("major", "PRIVATE", a, 2.0);
+
+    GroupStatResult annotated = SignalAnnotator.annotateBundle(
+        AnalysisMode.SIGNAL, bundle, channels, List.of(a, b), "test");
+
+    SignalSourceSpec spec = new SignalSourceSpec();
+    spec.setChannels(channels);
+    AnalysisSession session = AnalysisSession.get();
+    session.setSignalSpec(spec);
+    session.putAnnotation(AnalysisMode.SIGNAL, annotated, null, null, bundle);
+
+    SignalComparisonSettings settings = new SignalComparisonSettings();
+    settings.setGeneLevel(true);
+    settings.setMaxSharedSamples(1);
+    session.setSignalComparison(settings);
+
+    assertTrue(session.isAlleleCnPaintGateActive());
+    assertEquals(1, session.alleleCnPaintKeepLociSnapshot().size());
+    assertEquals(
+        AlleleCnEvent.LOH,
+        session.alleleCnPaintKeepLociSnapshot().get(0).event());
+
+    // Long artefact segment overlaps PRIVATE; only A is present for that unit.
+    assertEquals(
+        AlleleCnEvent.LOH,
+        session.alleleCnEventForPaint(a, "chr1", 100, 200, 0.0, 2.0));
+    assertNull(session.alleleCnEventForPaint(b, "chr1", 100, 200, 0.0, 2.0));
   }
 
   @Test
@@ -142,8 +235,8 @@ class AnalysisSessionAlleleCnPaintGateTest {
     assertEquals(1, session.alleleCnPaintKeepLociSnapshot().size());
     assertEquals(
         AlleleCnEvent.LOH,
-        session.alleleCnEventForPaint("chr1", 100, 200, 0.0, 2.0));
-    assertNull(session.alleleCnEventForPaint("chr1", 300, 400, 1.0, 2.0));
+        session.alleleCnEventForPaint(track, "chr1", 100, 200, 0.0, 2.0));
+    assertNull(session.alleleCnEventForPaint(track, "chr1", 300, 400, 1.0, 2.0));
   }
 
   @Test
@@ -162,6 +255,6 @@ class AnalysisSessionAlleleCnPaintGateTest {
     // Without gate, raw classifier wins (Gain paints).
     assertEquals(
         AlleleCnEvent.GAIN,
-        session.alleleCnEventForPaint("1", 1, 2, 1.0, 2.0));
+        session.alleleCnEventForPaint(null, "1", 1, 2, 1.0, 2.0));
   }
 }

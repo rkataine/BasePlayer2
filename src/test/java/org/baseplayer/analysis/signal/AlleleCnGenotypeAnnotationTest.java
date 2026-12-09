@@ -62,15 +62,15 @@ class AlleleCnGenotypeAnnotationTest {
     Path offPath = tempDir.resolve("off.tsv");
     AnalysisLongTsvExport.writeSignalAnnotation(offPath, session);
     String off = Files.readString(offPath);
-    assertFalse(off.contains("genotype"));
+    assertFalse(off.contains("Genotype"));
     assertTrue(off.startsWith(
-        "gene_name\tchrom\tstart\tend\tMinor\tMajor\tn_signal\tsamples\tdirection\n"));
+        "Gene\tChrom\tStart\tEnd\tMinor\tMajor\tSample count\tSamples\tEvent type\n"));
 
     session.setShowAlleleCnGenotype(true);
     Path onPath = tempDir.resolve("on.tsv");
     AnalysisLongTsvExport.writeSignalAnnotation(onPath, session);
     String text = Files.readString(onPath);
-    assertTrue(text.contains("genotype"));
+    assertTrue(text.contains("Genotype"));
     assertTrue(text.contains("child"));
     assertTrue(text.contains("AA"));
   }
@@ -80,11 +80,11 @@ class AlleleCnGenotypeAnnotationTest {
     assertEquals(8, AnalysisLongTsvExport.annotationHeaders(false).size());
     assertEquals(9, AnalysisLongTsvExport.annotationHeaders(true).size());
     assertEquals(
-        "genotype",
+        "Genotype",
         AnalysisLongTsvExport.annotationHeaders(true).get(8));
     assertEquals(
-        List.of("gene_name", "chrom", "start", "end", "Minor", "Major",
-            "n_signal", "samples", "direction"),
+        List.of("Gene", "Chrom", "Start", "End", "Minor", "Major",
+            "Sample count", "Samples", "Event type"),
         AnalysisLongTsvExport.annotationHeaders(false, alleleCnChannels()));
   }
 

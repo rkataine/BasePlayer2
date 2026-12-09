@@ -43,49 +43,49 @@ public final class AnalysisLongTsvExport {
    * Prefer {@link #annotationHeaders(boolean, List)} when channels are known.
    */
   public static final List<String> ANNOTATION_HEADERS = List.of(
-      "gene_name",
-      "chrom",
-      "start",
-      "end",
-      "value",
-      "n_signal",
-      "samples",
-      "direction");
+      "Gene",
+      "Chrom",
+      "Start",
+      "End",
+      "Value",
+      "Sample count",
+      "Samples",
+      "Event type");
 
-  /** Annotation headers with a single {@code value} column. */
+  /** Annotation headers with a single {@code Value} column. */
   public static List<String> annotationHeaders(boolean includeGenotype) {
     return annotationHeaders(includeGenotype, List.of());
   }
 
   /**
-   * Annotation headers: {@code gene_name}…locus, then one column per selected channel
-   * (e.g. Minor / Major), or a single {@code value} when channels are empty
+   * Annotation headers: Gene…locus, then one column per selected channel
+   * (e.g. Minor / Major), or a single {@code Value} when channels are empty
    * (BigWig / single-matrix annotate).
    */
   public static List<String> annotationHeaders(
       boolean includeGenotype, List<SignalChannel> channels) {
     List<String> headers = new ArrayList<>();
-    headers.add("gene_name");
-    headers.add("chrom");
-    headers.add("start");
-    headers.add("end");
+    headers.add("Gene");
+    headers.add("Chrom");
+    headers.add("Start");
+    headers.add("End");
     headers.addAll(valueColumnHeaders(channels));
-    headers.add("n_signal");
-    headers.add("samples");
-    headers.add("direction");
+    headers.add("Sample count");
+    headers.add("Samples");
+    headers.add("Event type");
     if (includeGenotype) {
-      headers.add("genotype");
+      headers.add("Genotype");
     }
     return headers;
   }
 
   /**
    * Value column names for annotation export: channel labels when present,
-   * otherwise the known single {@code value} field.
+   * otherwise the known single {@code Value} field.
    */
   public static List<String> valueColumnHeaders(List<SignalChannel> channels) {
     if (channels == null || channels.isEmpty()) {
-      return List.of("value");
+      return List.of("Value");
     }
     Set<String> used = new LinkedHashSet<>();
     List<String> out = new ArrayList<>(channels.size());
@@ -95,7 +95,7 @@ public final class AnalysisLongTsvExport {
       }
       String base = ch.label() != null && !ch.label().isBlank() ? ch.label().trim() : ch.id();
       if (base == null || base.isBlank()) {
-        base = "value";
+        base = "Value";
       }
       String name = base;
       int n = 2;
@@ -104,7 +104,7 @@ public final class AnalysisLongTsvExport {
       }
       out.add(name);
     }
-    return out.isEmpty() ? List.of("value") : out;
+    return out.isEmpty() ? List.of("Value") : out;
   }
 
   /**

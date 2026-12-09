@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -440,6 +441,10 @@ public final class SessionDocumentSync {
       trackSpec.signalLayout = track.getSignalLayout() != null
           ? track.getSignalLayout().name()
           : SampleTrack.SignalLayout.OVERLAY.name();
+      trackSpec.includedInProject = track.isIncludedInProject();
+      trackSpec.metadata = track.getMetadata().isEmpty()
+          ? new LinkedHashMap<>()
+          : new LinkedHashMap<>(track.getMetadata());
 
       for (Sample sample : track.getSamples()) {
         if (sample.getDataType() == Sample.DataType.VCF && sample.getPath() != null) {
@@ -458,8 +463,16 @@ public final class SessionDocumentSync {
           trackSpec.samples.add(tableSpec);
           continue;
         }
-        if (sample.getBamFile() == null
-            && sample.getBedTrack() == null
+        // Path-only BAM/CRAM (never ensureOpen'd) has no AlignmentFile handle — persist by type+path.
+        if (sample.getDataType() == Sample.DataType.BAM && sample.getPath() != null) {
+          ProjectDocument.SampleFileSpec bamSpec =
+              capturePathAsSampleFile("BAM", sample.getPath(), projectFile);
+          bamSpec.visible = sample.visible;
+          bamSpec.overlay = sample.overlay;
+          trackSpec.samples.add(bamSpec);
+          continue;
+        }
+        if (sample.getBedTrack() == null
             && sample.getBigWigTrack() == null
             && sample.getSangerTrace() == null) {
           continue;
@@ -746,13 +759,13 @@ public final class SessionDocumentSync {
 
   private static ProjectDocument.SampleFileSpec captureSampleFile(Sample sample, Path projectFile) {
     ProjectDocument.SampleFileSpec spec = new ProjectDocument.SampleFileSpec();
-    if (sample.getBamFile() != null) {
+    if (sample.getBamFile() != null || sample.getDataType() == Sample.DataType.BAM) {
       spec.type = "BAM";
-    } else if (sample.getBedTrack() != null) {
+    } else if (sample.getBedTrack() != null || sample.getDataType() == Sample.DataType.BED) {
       spec.type = "BED";
-    } else if (sample.getBigWigTrack() != null) {
+    } else if (sample.getBigWigTrack() != null || sample.getDataType() == Sample.DataType.BIGWIG) {
       spec.type = "BIGWIG";
-    } else if (sample.getSangerTrace() != null) {
+    } else if (sample.getSangerTrace() != null || sample.getDataType() == Sample.DataType.AB1) {
       spec.type = "AB1";
     } else {
       return null;

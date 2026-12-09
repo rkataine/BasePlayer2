@@ -78,6 +78,8 @@ public class MenuBarController {
   @FXML private MenuItem openDragenMenuItem;
   @FXML private MenuItem importSampleGroupsMenuItem;
   @FXML private MenuItem exportSampleGroupsMenuItem;
+  @FXML private MenuItem importSampleMetadataMenuItem;
+  @FXML private MenuItem exportSampleMetadataMenuItem;
   @FXML private Menu recentFilesMenu;
   @FXML private MenuItem saveProjectMenuItem;
   @FXML private MenuItem saveProjectAsMenuItem;
@@ -645,9 +647,15 @@ public class MenuBarController {
     MenuIcons.directory(openDragenMenuItem);
     MenuIcons.apply(importSampleGroupsMenuItem, FontAwesomeSolid.USERS, "#d0a050");
     MenuIcons.apply(exportSampleGroupsMenuItem, FontAwesomeSolid.FILE_EXPORT, "#d0a050");
+    MenuIcons.apply(importSampleMetadataMenuItem, FontAwesomeSolid.TABLE, "#d0a050");
+    MenuIcons.apply(exportSampleMetadataMenuItem, FontAwesomeSolid.FILE_EXPORT, "#d0a050");
     sampleRegistry.sampleGroupsRevisionProperty().addListener(
-        (obs, o, n) -> updateExportSampleGroupsMenuVisibility());
+        (obs, o, n) -> {
+          updateExportSampleGroupsMenuVisibility();
+          updateExportSampleMetadataMenuVisibility();
+        });
     updateExportSampleGroupsMenuVisibility();
+    updateExportSampleMetadataMenuVisibility();
     MenuIcons.apply(recentFilesMenu, FontAwesomeSolid.HISTORY, "#8a94a6");
     MenuIcons.apply(saveProjectMenuItem, FontAwesomeSolid.SAVE, "#6aab73");
     MenuIcons.apply(saveProjectAsMenuItem, FontAwesomeSolid.FILE_EXPORT, "#5b9bd5");
@@ -821,6 +829,17 @@ public class MenuBarController {
     org.baseplayer.io.SampleGroupMappingExporter.chooseAndExport(MainApp.stage);
   }
 
+  @FXML
+  private void importSampleMetadata() {
+    org.baseplayer.io.SampleMetadataImporter.chooseAndImport(MainApp.stage);
+    updateExportSampleMetadataMenuVisibility();
+  }
+
+  @FXML
+  private void exportSampleMetadata() {
+    org.baseplayer.io.SampleMetadataExporter.chooseAndExport(MainApp.stage);
+  }
+
   private void updateExportSampleGroupsMenuVisibility() {
     if (exportSampleGroupsMenuItem == null) {
       return;
@@ -830,6 +849,22 @@ public class MenuBarController {
           && sampleRegistry.getSampleGroups() != null
           && !sampleRegistry.getSampleGroups().isEmpty();
       exportSampleGroupsMenuItem.setDisable(!hasGroups);
+    };
+    if (Platform.isFxApplicationThread()) {
+      apply.run();
+    } else {
+      Platform.runLater(apply);
+    }
+  }
+
+  private void updateExportSampleMetadataMenuVisibility() {
+    if (exportSampleMetadataMenuItem == null) {
+      return;
+    }
+    Runnable apply = () -> {
+      boolean hasMeta = sampleRegistry != null
+          && !sampleRegistry.getMetadataFieldNames().isEmpty();
+      exportSampleMetadataMenuItem.setDisable(!hasMeta);
     };
     if (Platform.isFxApplicationThread()) {
       apply.run();

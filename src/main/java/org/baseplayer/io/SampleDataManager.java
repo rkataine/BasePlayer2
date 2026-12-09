@@ -88,29 +88,96 @@ public class SampleDataManager {
     if (selectedDirs == null || selectedDirs.isEmpty()) {
       return;
     }
+    // Expand / list on a loader thread — NFS roots freeze the FX thread otherwise
+    // (Ubuntu “Wait or Shut Down”).
+    ThreadRunner.get().submit(
+        "Scanning directories…",
+        () -> prepareDirectoryBatch(selectedDirs),
+        prepared -> {
+          if (prepared == null || prepared.batch().isEmpty()) {
+            return;
+          }
+          promptAndOpenPreparedDirectories(prepared);
+        });
+  }
+
+  /**
+   * Expanded sample directories ready for the settings dialog. Built off the FX
+   * thread so multi-root NFS scans do not block the UI.
+   */
+  record PreparedDirectoryBatch(
+      List<File> batch,
+      Map<File, String> groupNameOverride,
+      Map<File, Set<SampleFileKind>> typesByDir,
+      Map<SampleFileKind, List<SampleFileNameVariants.VariantOption>> variantsByKind) {}
+
+  static PreparedDirectoryBatch prepareDirectoryBatch(List<File> selectedDirs) {
     List<File> batch = new ArrayList<>();
+    Map<File, String> groupNameOverride = new LinkedHashMap<>();
+    Map<File, Set<SampleFileKind>> typesByDir = new LinkedHashMap<>();
+    Map<File, List<File>> filesByDir = new LinkedHashMap<>();
+    if (selectedDirs == null) {
+      return new PreparedDirectoryBatch(batch, groupNameOverride, typesByDir, Map.of());
+    }
     for (File dir : selectedDirs) {
-      if (dir != null && dir.isDirectory() && !listSampleFiles(dir).isEmpty()) {
-        batch.add(dir);
-      } else if (dir != null) {
+      if (dir == null || !dir.isDirectory()) {
+        continue;
+      }
+      List<File> resolved = resolveDirectoryBatch(dir);
+      if (resolved.isEmpty()) {
         System.err.println("No sample files found in: " + dir);
+        continue;
+      }
+      boolean expandedFromRoot = listSampleFiles(dir).isEmpty();
+      for (File child : resolved) {
+        if (child == null) {
+          continue;
+        }
+        List<File> files = listSampleFiles(child);
+        if (files.isEmpty()) {
+          System.err.println("No sample files found in: " + child);
+          continue;
+        }
+        EnumSet<SampleFileKind> kinds = EnumSet.noneOf(SampleFileKind.class);
+        for (File file : files) {
+          SampleFileKind kind = SampleFileKind.fromFile(file);
+          if (kind != null) {
+            kinds.add(kind);
+          }
+        }
+        batch.add(child);
+        typesByDir.put(child, kinds);
+        filesByDir.put(child, files);
+        if (expandedFromRoot) {
+          groupNameOverride.put(child, dir.getName());
+        }
       }
     }
-    if (batch.isEmpty()) {
-      return;
-    }
+    Map<SampleFileKind, List<SampleFileNameVariants.VariantOption>> variantsByKind =
+        SampleFileNameVariants.discoverMultiVariants(filesByDir);
+    return new PreparedDirectoryBatch(batch, groupNameOverride, typesByDir, variantsByKind);
+  }
+
+  /** Settings dialogs on FX, then hand off loading (scan + I/O stay off FX). */
+  private static void promptAndOpenPreparedDirectories(PreparedDirectoryBatch prepared) {
+    List<File> batch = prepared.batch();
+    Map<File, String> groupNameOverride = prepared.groupNameOverride();
+    Map<File, Set<SampleFileKind>> typesByDir = prepared.typesByDir();
+    Map<SampleFileKind, List<SampleFileNameVariants.VariantOption>> variantsByKind =
+        prepared.variantsByKind() != null ? prepared.variantsByKind() : Map.of();
 
     for (int i = 0; i < batch.size(); i++) {
       File dir = batch.get(i);
-      Set<SampleFileKind> available = detectTypesInDirectory(dir);
+      Set<SampleFileKind> available = typesByDir.getOrDefault(dir, Set.of());
       if (available.isEmpty()) {
-        System.err.println("No sample files found in: " + dir);
         continue;
       }
 
       int remainingIncludingThis = batch.size() - i;
+      String dialogLabel = groupNameOverride.getOrDefault(dir, dir.getName());
+      // For apply-to-all, show batch-wide variants; for one dir, still OK (subset).
       var settingsOpt = OpenDirectorySamplesDialog.show(
-          MainApp.stage, dir.getName(), remainingIncludingThis, available);
+          MainApp.stage, dialogLabel, remainingIncludingThis, available, variantsByKind);
       if (settingsOpt.isEmpty()) {
         if (i == 0) {
           return;
@@ -122,11 +189,11 @@ public class SampleDataManager {
       if (settings.applyToAll()) {
         // One load job for this dir + the rest — avoids parallel loads interleaving tracks.
         List<File> toOpen = new ArrayList<>(batch.subList(i, batch.size()));
-        openDirectoriesWithSettings(toOpen, settings);
+        openDirectoriesWithSettings(toOpen, settings, groupNameOverride);
         return;
       }
 
-      openDirectoriesWithSettings(List.of(dir), settings);
+      openDirectoriesWithSettings(List.of(dir), settings, groupNameOverride);
     }
   }
 
@@ -455,84 +522,158 @@ public class SampleDataManager {
   }
 
   private static void openDirectoriesWithSettings(
-      List<File> dirs, OpenDirectorySamplesDialog.Result settings) {
+      List<File> dirs,
+      OpenDirectorySamplesDialog.Result settings,
+      Map<File, String> groupNameOverride) {
     if (dirs == null || dirs.isEmpty() || settings == null) {
       return;
     }
+    Map<File, String> overrides =
+        groupNameOverride != null ? new LinkedHashMap<>(groupNameOverride) : Map.of();
+    List<File> dirsCopy = new ArrayList<>(dirs);
+    String label = dirsCopy.size() == 1
+        ? "Loading directory samples"
+        : "Loading " + dirsCopy.size() + " directories";
 
-    Map<File, List<File>> bamByDir = new LinkedHashMap<>();
-    Map<File, List<File>> bedByDir = new LinkedHashMap<>();
-    List<File> allVcfs = new ArrayList<>();
-    List<File> allBigWigs = new ArrayList<>();
-    List<File> allAb1s = new ArrayList<>();
-    Map<File, String> groupNameByDir = new LinkedHashMap<>();
+    // List files + load BAM/BED entirely off FX; only track registration hits FX.
+    ThreadRunner.get().submit(
+        label,
+        () -> {
+          CollectedDirectoryFiles collected =
+              collectDirectoryFiles(dirsCopy, settings, overrides);
+          if (collected.isEmpty()) {
+            return collected;
+          }
+          if (!collected.bamByDir().isEmpty() || !collected.bedByDir().isEmpty()) {
+            Map<File, List<SampleTrack>> created = loadBamAndBedSamples(
+                collected.bamByDir(),
+                collected.bedByDir(),
+                settings.separateTracks(),
+                collected.failures());
+            collected.createdByDir().putAll(created);
+          }
+          return collected;
+        },
+        collected -> {
+          if (collected == null || collected.isEmpty()) {
+            return;
+          }
+          if (settings.addToGroup() && !collected.createdByDir().isEmpty()) {
+            assignDirectoryGroups(collected.createdByDir(), collected.groupNameByDir());
+          }
+          SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+          if (registry.getDisplayedTrackCount() > 0) {
+            registry.showAllTracksResetHeight();
+          }
+          ProjectSessionState.get().markDirty();
+          GenomicCanvas.update.set(!GenomicCanvas.update.get());
+          MainController.initializeLoadRegionButton();
+          MainController.addLoadRegionButtonToViewport();
 
+          if (!collected.allVcfs().isEmpty()) {
+            loadDirectoryVcfs(
+                collected.allVcfs(),
+                settings.addToGroup(),
+                collected.groupNameByDir(),
+                collected.failures());
+          } else {
+            collected.failures().commitAndShowLater();
+          }
+          for (File bigWig : collected.allBigWigs()) {
+            addBigWigFile(bigWig);
+          }
+          if (!collected.allAb1s().isEmpty()) {
+            addAb1Files(collected.allAb1s());
+          }
+        });
+  }
+
+  /** Files discovered under selected sample directories (built off the FX thread). */
+  private static final class CollectedDirectoryFiles {
+    private final Map<File, List<File>> bamByDir = new LinkedHashMap<>();
+    private final Map<File, List<File>> bedByDir = new LinkedHashMap<>();
+    private final List<File> allVcfs = new ArrayList<>();
+    private final List<File> allBigWigs = new ArrayList<>();
+    private final List<File> allAb1s = new ArrayList<>();
+    private final Map<File, String> groupNameByDir = new LinkedHashMap<>();
+    private final Map<File, List<SampleTrack>> createdByDir = new LinkedHashMap<>();
+    private final SampleOpenFailuresDialog failures = SampleOpenFailuresDialog.create();
+
+    Map<File, List<File>> bamByDir() { return bamByDir; }
+    Map<File, List<File>> bedByDir() { return bedByDir; }
+    List<File> allVcfs() { return allVcfs; }
+    List<File> allBigWigs() { return allBigWigs; }
+    List<File> allAb1s() { return allAb1s; }
+    Map<File, String> groupNameByDir() { return groupNameByDir; }
+    Map<File, List<SampleTrack>> createdByDir() { return createdByDir; }
+    SampleOpenFailuresDialog failures() { return failures; }
+
+    boolean isEmpty() {
+      return bamByDir.isEmpty() && bedByDir.isEmpty() && allVcfs.isEmpty()
+          && allBigWigs.isEmpty() && allAb1s.isEmpty();
+    }
+  }
+
+  private static CollectedDirectoryFiles collectDirectoryFiles(
+      List<File> dirs,
+      OpenDirectorySamplesDialog.Result settings,
+      Map<File, String> groupNameOverride) {
+    CollectedDirectoryFiles collected = new CollectedDirectoryFiles();
+    Map<File, String> overrides = groupNameOverride != null ? groupNameOverride : Map.of();
+    if (dirs == null || settings == null || settings.types() == null || settings.types().isEmpty()) {
+      return collected;
+    }
+    Set<SampleFileKind> types = settings.types();
+    Map<SampleFileKind, Set<String>> variants = settings.selectedVariants();
+
+    Map<File, List<File>> allFilesByDir = SampleFileNameVariants.listSampleFilesByDir(dirs);
+    Map<File, String> bamStemByDir = SampleFileNameVariants.bamStemByDir(allFilesByDir);
+    List<String> allBamStems = SampleFileNameVariants.bamStemsFrom(allFilesByDir);
+    Map<File, Map<SampleFileKind, String>> kindLcpByDir =
+        SampleFileNameVariants.kindLcpByDir(allFilesByDir);
+
+    int index = 0;
+    int total = Math.max(1, dirs.size());
     for (File dir : dirs) {
+      index++;
+      org.baseplayer.services.LoadingManager.get().setProgress(index, total);
       if (dir == null) {
         continue;
       }
-      List<File> files = listFilesOfKinds(dir, settings.types());
+      List<File> files = allFilesByDir.getOrDefault(dir, List.of());
       if (files.isEmpty()) {
         continue;
       }
-      groupNameByDir.put(dir, dir.getName());
+      String dirBamStem = bamStemByDir.getOrDefault(dir, "");
+      Map<SampleFileKind, String> lcpByKind = kindLcpByDir.getOrDefault(dir, Map.of());
+      boolean added = false;
       for (File file : files) {
         SampleFileKind kind = SampleFileKind.fromFile(file);
-        if (kind == null) {
+        if (kind == null || !types.contains(kind)) {
           continue;
         }
+        Set<String> selected = SampleFileNameVariants.selectedOrAll(variants, kind);
+        if (selected != null) {
+          String kindLcp = lcpByKind.getOrDefault(kind, "");
+          if (!SampleFileNameVariants.matchesSelectedVariant(
+              file, kind, selected, dirBamStem, allBamStems, kindLcp)) {
+            continue;
+          }
+        }
+        added = true;
         switch (kind) {
-          case BAM -> bamByDir.computeIfAbsent(dir, key -> new ArrayList<>()).add(file);
-          case BED -> bedByDir.computeIfAbsent(dir, key -> new ArrayList<>()).add(file);
-          case VCF -> allVcfs.add(file);
-          case BIGWIG -> allBigWigs.add(file);
-          case AB1 -> allAb1s.add(file);
+          case BAM -> collected.bamByDir.computeIfAbsent(dir, key -> new ArrayList<>()).add(file);
+          case BED -> collected.bedByDir.computeIfAbsent(dir, key -> new ArrayList<>()).add(file);
+          case VCF -> collected.allVcfs.add(file);
+          case BIGWIG -> collected.allBigWigs.add(file);
+          case AB1 -> collected.allAb1s.add(file);
         }
       }
-    }
-
-    boolean loadBamOrBed = !bamByDir.isEmpty() || !bedByDir.isEmpty();
-    if (loadBamOrBed) {
-      SampleOpenFailuresDialog failures = SampleOpenFailuresDialog.create();
-      ThreadRunner.get().submit(
-          "Loading directory samples",
-          () -> loadBamAndBedSamples(bamByDir, bedByDir, settings.separateTracks(), failures),
-          createdByDir -> {
-            if (createdByDir != null && settings.addToGroup()) {
-              assignDirectoryGroups(createdByDir, groupNameByDir);
-            }
-            SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
-            if (registry.getDisplayedTrackCount() > 0) {
-              registry.showAllTracksResetHeight();
-            }
-            ProjectSessionState.get().markDirty();
-            GenomicCanvas.update.set(!GenomicCanvas.update.get());
-            MainController.initializeLoadRegionButton();
-            MainController.addLoadRegionButtonToViewport();
-
-            if (!allVcfs.isEmpty()) {
-              loadDirectoryVcfs(allVcfs, settings.addToGroup(), groupNameByDir, failures);
-            } else {
-              failures.commitAndShowLater();
-            }
-            for (File bigWig : allBigWigs) {
-              addBigWigFile(bigWig);
-            }
-            if (!allAb1s.isEmpty()) {
-              addAb1Files(allAb1s);
-            }
-          });
-    } else {
-      if (!allVcfs.isEmpty()) {
-        loadDirectoryVcfs(allVcfs, settings.addToGroup(), groupNameByDir, null);
-      }
-      for (File bigWig : allBigWigs) {
-        addBigWigFile(bigWig);
-      }
-      if (!allAb1s.isEmpty()) {
-        addAb1Files(allAb1s);
+      if (added) {
+        collected.groupNameByDir.put(dir, overrides.getOrDefault(dir, dir.getName()));
       }
     }
+    return collected;
   }
 
   private static Map<File, List<SampleTrack>> loadBamAndBedSamples(
@@ -589,14 +730,23 @@ public class SampleDataManager {
     }
 
     Map<File, List<SampleTrack>> fxCreated = new LinkedHashMap<>();
+    Runnable createOnFx = () -> {
+      // One session/viewport sync after the whole batch — per-add sync freezes FX.
+      registry.beginBatchTrackMutation();
+      try {
+        createTracksFromSamples(
+            bamSamplesByDir, bedSamplesByDir, separateTracks, registry, fxCreated);
+      } finally {
+        registry.endBatchTrackMutation();
+      }
+    };
     if (Platform.isFxApplicationThread()) {
-      createTracksFromSamples(bamSamplesByDir, bedSamplesByDir, separateTracks, registry, fxCreated);
+      createOnFx.run();
     } else {
       CountDownLatch latch = new CountDownLatch(1);
       Platform.runLater(() -> {
         try {
-          createTracksFromSamples(
-              bamSamplesByDir, bedSamplesByDir, separateTracks, registry, fxCreated);
+          createOnFx.run();
         } finally {
           latch.countDown();
         }
@@ -617,32 +767,12 @@ public class SampleDataManager {
       boolean separateTracks,
       SampleRegistry registry,
       Map<File, List<SampleTrack>> out) {
+    applyBamBatchFileNameParts(bamSamplesByDir);
     for (Map.Entry<File, List<Sample>> entry : bamSamplesByDir.entrySet()) {
       List<SampleTrack> tracks = out.computeIfAbsent(entry.getKey(), key -> new ArrayList<>());
-      if (separateTracks) {
-        for (Sample sample : entry.getValue()) {
-          SampleTrack track = addOrMergeSampleReturningTrack(registry, sample);
-          if (track != null && !tracks.contains(track)) {
-            tracks.add(track);
-          }
-        }
-      } else if (!entry.getValue().isEmpty()) {
-        Sample first = entry.getValue().get(0);
-        SampleTrack track = addOrMergeSampleReturningTrack(registry, first);
-        for (int i = 1; i < entry.getValue().size(); i++) {
-          Sample next = entry.getValue().get(i);
-          SampleTrack existing = registry.findTrackMatchingName(next.getName());
-          if (existing != null) {
-            existing.addSample(next);
-            preferShorterTrackName(existing, next.getName());
-            if (!tracks.contains(existing)) {
-              tracks.add(existing);
-            }
-          } else if (track != null) {
-            track.addSample(next);
-            preferShorterTrackName(track, next.getName());
-          }
-        }
+      // Always map each BAM through SampleMapper — never pile siblings onto the first track.
+      for (Sample sample : entry.getValue()) {
+        SampleTrack track = addOrMergeSampleReturningTrack(registry, sample);
         if (track != null && !tracks.contains(track)) {
           tracks.add(track);
         }
@@ -682,6 +812,52 @@ public class SampleDataManager {
   }
 
   /**
+   * Run {@link SampleFileNameVariants#analyzeKindCohort} once across the BAM
+   * batch so shared role tails (e.g. {@code _nodups}) strip like VCF cohorts.
+   */
+  private static void applyBamBatchFileNameParts(Map<File, List<Sample>> bamSamplesByDir) {
+    if (bamSamplesByDir == null || bamSamplesByDir.isEmpty()) {
+      return;
+    }
+    List<String> stems = new ArrayList<>();
+    List<Sample> all = new ArrayList<>();
+    for (List<Sample> samples : bamSamplesByDir.values()) {
+      if (samples == null) {
+        continue;
+      }
+      for (Sample sample : samples) {
+        if (sample == null || sample.getPath() == null) {
+          continue;
+        }
+        String stem = SampleRegistry.normalizeNameKey(
+            sample.getPath().getFileName() != null
+                ? sample.getPath().getFileName().toString()
+                : sample.getName());
+        if (stem.isEmpty()) {
+          continue;
+        }
+        stems.add(stem);
+        all.add(sample);
+      }
+    }
+    if (stems.isEmpty()) {
+      return;
+    }
+    Map<String, SampleFileNameVariants.FileNameParts> partsByStem =
+        SampleFileNameVariants.analyzeKindCohort(stems, List.of());
+    for (int i = 0; i < all.size(); i++) {
+      Sample sample = all.get(i);
+      String stem = stems.get(i);
+      SampleFileNameVariants.FileNameParts parts = partsByStem.get(stem);
+      if (parts != null) {
+        sample.setFileNameParts(parts.sampleBase(), parts.sharedSuffix());
+      } else {
+        sample.setFileNameParts(stem, "");
+      }
+    }
+  }
+
+  /**
    * Attach {@code sample} to an existing track when names match by equality or
    * mutual substring; otherwise create a new track. When merging onto a longer
    * prefixed name, the shorter sample name becomes the track display name.
@@ -689,19 +865,8 @@ public class SampleDataManager {
    * @return true if a <em>new</em> track was created
    */
   private static boolean addSampleMergingByName(SampleRegistry registry, Sample sample) {
-    if (registry == null || sample == null) {
-      return false;
-    }
-    SampleTrack existing = registry.findTrackMatchingName(sample.getName());
-    if (existing != null) {
-      existing.addSample(sample);
-      preferShorterTrackName(existing, sample.getName());
-      return false;
-    }
-    SampleTrack track = new SampleTrack(sample);
-    registry.getSampleTracks().add(track);
-    registry.getSampleList().add(sample.getName());
-    return true;
+    ensureSampleFileNameParts(sample);
+    return SampleMapper.attachSample(registry, sample);
   }
 
   /** Like {@link #addSampleMergingByName} but returns the track the sample landed on. */
@@ -709,22 +874,63 @@ public class SampleDataManager {
     if (registry == null || sample == null) {
       return null;
     }
-    SampleTrack existing = registry.findTrackMatchingName(sample.getName());
-    if (existing != null) {
-      existing.addSample(sample);
-      preferShorterTrackName(existing, sample.getName());
-      return existing;
+    ensureSampleFileNameParts(sample);
+    SampleMapper.attachSample(registry, sample);
+    if (sample.getDataType() == Sample.DataType.BAM && sample.getPath() != null) {
+      SampleTrack bamOwner = findTrackOwningBam(registry, sample.getPath());
+      if (bamOwner != null) {
+        return bamOwner;
+      }
     }
-    SampleTrack track = new SampleTrack(sample);
-    registry.getSampleTracks().add(track);
-    registry.getSampleList().add(sample.getName());
-    return track;
+    SampleTrack byPath = findTrackOwningSamplePath(registry, sample.getPath());
+    if (byPath != null) {
+      return byPath;
+    }
+    return registry.findTrackMatchingName(sample.getSampleBase());
+  }
+
+  /** Apply default filename parts when the sample does not already have a role suffix. */
+  static void ensureSampleFileNameParts(Sample sample) {
+    if (sample == null || sample.getPath() == null) {
+      return;
+    }
+    if (sample.getSharedSuffix() != null && !sample.getSharedSuffix().isEmpty()) {
+      return;
+    }
+    String stem = SampleRegistry.normalizeNameKey(
+        sample.getPath().getFileName() != null
+            ? sample.getPath().getFileName().toString()
+            : sample.getName());
+    if (!stem.isEmpty()) {
+      sample.setFileNameParts(stem, "");
+    }
+  }
+
+  private static SampleTrack findTrackOwningSamplePath(SampleRegistry registry, Path path) {
+    if (registry == null || path == null) {
+      return null;
+    }
+    String key = path.toAbsolutePath().normalize().toString();
+    for (SampleTrack track : registry.getSampleTracks()) {
+      if (track == null) {
+        continue;
+      }
+      for (Sample sample : track.getSamples()) {
+        if (sample != null && sample.getPath() != null
+            && key.equals(sample.getPath().toAbsolutePath().normalize().toString())) {
+          return track;
+        }
+      }
+    }
+    return null;
   }
 
   /**
-   * If {@code candidateName} is a shorter mutual-substring match of the track's
-   * current display name, rename the track to that shorter name (keeps sidebar
-   * labels clean when a prefixed file was opened first).
+   * If {@code candidateName} is a shorter <em>delimiter-bounded prefix</em> of the
+   * track's display name, rename to that shorter id (e.g. long BAM stem opened
+   * first, then short sample id). Never uses undelimited {@code contains}, so
+   * study-prefixed bases like {@code 1063_cnv_CRC-SW-U0001-T} are not stripped
+   * down to {@code U0001-T}.
    */
   static void preferShorterTrackName(SampleTrack track, String candidateName) {
     if (track == null || candidateName == null) {
@@ -740,10 +946,14 @@ public class SampleDataManager {
     }
     String candidateLower = candidate.toLowerCase(java.util.Locale.ROOT);
     String currentLower = current.toLowerCase(java.util.Locale.ROOT);
-    if (!currentLower.contains(candidateLower) && !candidateLower.contains(currentLower)) {
+    // Only rename when candidate is a delimiter-bounded prefix of current.
+    if (!currentLower.startsWith(candidateLower)) {
       return;
     }
-    // Prefer the shorter token as the canonical individual name.
+    if (currentLower.length() > candidateLower.length()
+        && !isNameBoundary(currentLower, candidateLower.length())) {
+      return;
+    }
     track.setName(candidate);
     track.setCustomName(null);
     SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
@@ -858,6 +1068,9 @@ public class SampleDataManager {
     for (Map.Entry<String, List<SampleTrack>> entry : byGroupName.entrySet()) {
       SampleGroup group = ensureDirectoryGroup(registry, entry.getKey());
       registry.setTracksExclusiveGroup(entry.getValue(), group.getId());
+    }
+    for (SampleTrack track : registry.getSampleTracks()) {
+      sortTrackSamples(track);
     }
   }
 
@@ -1736,6 +1949,7 @@ public class SampleDataManager {
       if (data == null) {
         continue;
       }
+      // Exact only here — strong fuzzy remaps go through SampleMapper / Map samples.
       SampleTrack existing = registry != null
           ? registry.findTrackMatchingName(data.getName())
           : null;
@@ -2631,6 +2845,8 @@ public class SampleDataManager {
     int probedOpens = 0;
     boolean sawMatchInProbe = false;
     boolean forceSeparateRemaining = false;
+    Map<String, SampleFileNameVariants.FileNameParts> partsByStem =
+        SampleFileNameVariants.analyzeVcfFiles(files);
     try {
       for (int index = 0; index < files.size(); index++) {
         if (Thread.currentThread().isInterrupted()) {
@@ -2655,7 +2871,7 @@ public class SampleDataManager {
 
         try {
           VcfOpenResult result = loadVcfFileSynchronously(
-              file, true, failures, somaticBatch, forceSeparateRemaining);
+              file, true, failures, somaticBatch, forceSeparateRemaining, partsByStem);
           if (result.createdTracks()) {
             addedTracks = true;
           }
@@ -2790,7 +3006,8 @@ public class SampleDataManager {
       boolean deferUi,
       SampleOpenFailuresDialog failures,
       SomaticSampleResolver.BatchContext somaticBatch,
-      boolean forceSeparateTracks) throws IOException {
+      boolean forceSeparateTracks,
+      Map<String, SampleFileNameVariants.FileNameParts> partsByStem) throws IOException {
     if (file == null || !file.exists()) {
       throw new IOException("VCF file not found: " + file);
     }
@@ -2800,71 +3017,61 @@ public class SampleDataManager {
     }
     
     Path vcfPath = file.toPath();
-    VcfReader reader = new VcfReader(vcfPath);
-    if (!reader.hasTbiOrCsiIndex()) {
-      try { reader.close(); } catch (IOException ignored) {}
+    if (!VcfReader.hasSiblingIndex(vcfPath)) {
       throw new IOException("Tabix/CSI index (.tbi/.csi) not found for: " + vcfPath);
     }
-    VariantLoader loader = new VariantLoader(reader);
-    SomaticSampleResolver.resolve(
-        loader, true, somaticBatch != null ? somaticBatch : new SomaticSampleResolver.BatchContext());
-    // Match against tracks that already existed before this file (incl. earlier in batch).
-    boolean matchedExisting = loader.getMappedSampleCount() > 0;
+
+    // Cheap open: filename track only — header bind deferred to first stream.
+    String stem = SampleFileNameVariants.stemOf(file);
+    SampleFileNameVariants.FileNameParts parts = partsByStem != null ? partsByStem.get(stem) : null;
+    String trackName = trackNameForNewVcfSample(stem, file, partsByStem);
+    if (trackName == null || trackName.isBlank()) {
+      trackName = stem;
+    }
+
+    VariantLoader loader = VariantLoader.fromMetadata(
+        vcfPath, List.of(trackName), null, null);
     if (forceSeparateTracks) {
-      // No name matching for the remainder of a large batch with no probe matches.
       loader.detachFromExistingTracks();
     }
-    
-    List<String> unmappedSamples = new ArrayList<>(loader.getUnmappedSamples());
-    
-    VcfManager.VcfData vcfData = VcfManager.getInstance().registerLoadedVcf(reader, loader, file);
+
+    VcfManager.VcfData vcfData = VcfManager.getInstance().registerUnboundVcf(file, loader);
     if (vcfData == null) {
-      try { reader.close(); } catch (IOException ignored) {}
-      loader.setVcfReader(null);
-      return new VcfOpenResult(false, matchedExisting, false);
+      return VcfOpenResult.none();
     }
 
-    // Create tracks on this thread (same as session restore) so mapping is ready
-    // before the batch completion callback starts variant loading.
+    SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
     boolean addedTracks = false;
-    if (!unmappedSamples.isEmpty()) {
-      SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
-      if (forceSeparateTracks) {
-        for (String sampleName : unmappedSamples) {
-          SampleTrack track = new SampleTrack(sampleName);
-          registry.getSampleTracks().add(track);
-          registry.getSampleList().add(sampleName);
-          loader.bindSampleToTrack(sampleName, registry.getSampleTracks().size() - 1);
-          addedTracks = true;
-        }
-      } else {
-        for (String sampleName : unmappedSamples) {
-          if (registry.findTrackMatchingName(sampleName) != null) {
-            continue;
-          }
-          SampleTrack track = new SampleTrack(sampleName);
-          registry.getSampleTracks().add(track);
-          registry.getSampleList().add(sampleName);
-          addedTracks = true;
-        }
-        loader.updateMapping();
-      }
+    boolean matchedExisting = false;
+    SampleTrack track = forceSeparateTracks
+        ? null
+        : SampleMapper.findTrack(registry, trackName, parts);
+    if (track != null) {
+      matchedExisting = true;
+    } else {
+      track = new SampleTrack(trackName);
+      registry.getSampleTracks().add(track);
+      registry.getSampleList().add(trackName);
+      addedTracks = true;
+    }
+    Sample vcfSample = new Sample(vcfPath, Sample.DataType.VCF);
+    if (parts != null) {
+      vcfSample.setFileNameParts(parts.sampleBase(), parts.sharedSuffix());
+    } else {
+      vcfSample.setFileNameParts(trackName, "");
+    }
+    if (!trackHasSamplePath(track, vcfPath)) {
+      track.addSample(vcfSample);
+    }
+    sortTrackSamples(track);
+    int idx = registry.getTrackIndex(track);
+    if (idx >= 0) {
+      loader.bindSampleToTrack(trackName, idx);
     }
 
-    // Sidebar VCF entries — safe on the worker thread; no canvas resize.
-    attachVcfSamplesToMappedTracks(loader, vcfPath);
-    // Co-located BAM/CRAM with a matching sample or file stem → same track.
-    // Skip in separate-track remainder (avoids scanning + name matching per file).
     if (!forceSeparateTracks) {
-      attachMatchingBamsForMappedTracks(loader, vcfPath, failures);
+      attachMatchingBamToTrack(track, vcfPath, failures);
     }
-
-    if (loader.getMappedSampleCount() == 0) {
-      System.err.println("Warning: Could not create or map any VCF samples from: " + file);
-    }
-
-    // Mate index after sample→track mapping, while reader is still open.
-    VcfManager.getInstance().prepareMateSupportInline(vcfData);
 
     final boolean createdTracks = addedTracks;
     if (!deferUi) {
@@ -2876,12 +3083,7 @@ public class SampleDataManager {
         GenomicCanvas.update.set(!GenomicCanvas.update.get());
       });
     }
-    
-    // Close reader on background thread to free VCFHeader and tabix index immediately
-    try { reader.close(); } catch (IOException ignored) {}
-    vcfData.reader = null;  // Null out reader in VcfData
-    loader.setVcfReader(null);  // Release loader's reference too
-    
+
     UserPreferences.addRecentFile("VCF", file);
     return new VcfOpenResult(createdTracks, matchedExisting, true);
   }
@@ -2906,6 +3108,7 @@ public class SampleDataManager {
       SampleTrack track = registry.getSampleTracks().get(trackIndex);
       addVcfSampleIfMissing(track, vcfPath);
       preferShorterTrackName(track, entry.getKey());
+      sortTrackSamples(track);
     }
   }
 
@@ -2934,7 +3137,7 @@ public class SampleDataManager {
     boolean allowVcfStemMatch = mapping.size() == 1;
     Set<String> claimedBamPaths = new HashSet<>();
 
-    for (Map.Entry<String, Integer> entry : mapping.entrySet()) {
+    for (Map.Entry<String, Integer> entry : new ArrayList<>(mapping.entrySet())) {
       Integer trackIndex = entry.getValue();
       if (trackIndex == null || trackIndex < 0
           || trackIndex >= registry.getSampleTracks().size()) {
@@ -2949,11 +3152,22 @@ public class SampleDataManager {
         continue;
       }
       String pathKey = bamPath.toAbsolutePath().normalize().toString();
-      if (!claimedBamPaths.add(pathKey) || isBamPathAlreadyOpen(registry, bamPath)) {
+      if (!claimedBamPaths.add(pathKey)) {
+        continue;
+      }
+      SampleTrack bamOwner = findTrackOwningBam(registry, bamPath);
+      if (bamOwner != null) {
+        // BAM already open (typical directory open: BAM track first, then VCF) —
+        // remap this VCF sample onto the BAM track instead of leaving a VCF-only row.
+        remapVcfSampleOntoBamTrack(loader, registry, entry.getKey(), track, bamOwner, vcfPath);
+        continue;
+      }
+      if (trackHasSamplePath(track, bamPath)) {
         continue;
       }
       track.addSample(new Sample(bamPath));
       preferShorterTrackName(track, SampleRegistry.normalizeNameKey(bamPath.getFileName().toString()));
+      sortTrackSamples(track);
       UserPreferences.addRecentFile("BAM", bamPath.toFile());
     }
   }
@@ -2971,11 +3185,12 @@ public class SampleDataManager {
     if (bamPath == null) {
       bamPath = findMatchingBamBesideVcf(vcfPath, track.getName(), true);
     }
-    if (bamPath == null || isBamPathAlreadyOpen(registry, bamPath)) {
+    if (bamPath == null || isBamPathAlreadyOpen(registry, bamPath) || trackHasSamplePath(track, bamPath)) {
       return;
     }
     track.addSample(new Sample(bamPath));
     preferShorterTrackName(track, SampleRegistry.normalizeNameKey(bamPath.getFileName().toString()));
+    sortTrackSamples(track);
     UserPreferences.addRecentFile("BAM", bamPath.toFile());
   }
 
@@ -2983,11 +3198,120 @@ public class SampleDataManager {
     return track != null && track.hasBamSample();
   }
 
-  private static boolean isBamPathAlreadyOpen(SampleRegistry registry, Path bamPath) {
-    if (registry == null || bamPath == null) {
-      return false;
+  /**
+   * Track display name for a newly created site-only / unmapped VCF sample.
+   * Uses cohort {@link SampleFileNameVariants.FileNameParts#sampleBase()} when
+   * available (stem minus shared role suffix; study prefix kept).
+   */
+  static String trackNameForNewVcfSample(
+      String sampleName,
+      File file,
+      Map<String, SampleFileNameVariants.FileNameParts> partsByStem) {
+    if (partsByStem == null || partsByStem.isEmpty()) {
+      return sampleName != null ? sampleName : "";
     }
-    String pathKey = bamPath.toAbsolutePath().normalize().toString();
+    String stem = file != null ? SampleFileNameVariants.stemOf(file) : "";
+    SampleFileNameVariants.FileNameParts parts = null;
+    if (!stem.isEmpty()) {
+      parts = partsByStem.get(stem);
+    }
+    if (parts == null && sampleName != null) {
+      parts = partsByStem.get(sampleName);
+    }
+    if (parts != null && !parts.sampleBase().isBlank()) {
+      return parts.sampleBase();
+    }
+    return sampleName != null ? sampleName : "";
+  }
+
+  /**
+   * Bind still-unmapped VCF sample IDs onto existing tracks whose names or BAM
+   * basenames are a delimiter-bounded prefix extension (e.g. {@code ALE8_S18} →
+   * {@code ALE8_S18_…_nodups_recal}). Weak shared-prefix scores are ignored so
+   * peer cohort stems ({@code 1063_cnv_CRC-SW-U0001-T} vs {@code …-U0002-T}) do
+   * not collapse onto one track. Exact matches are already handled by
+   * {@link SampleRegistry#findTrackMatchingName}.
+   */
+  static void fuzzyBindUnmappedSamples(VariantLoader loader) {
+    if (loader == null) {
+      return;
+    }
+    SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
+    for (String sampleName : new ArrayList<>(loader.getUnmappedSamples())) {
+      SampleTrack fuzzy = findUniqueFuzzyMatchingTrack(registry, sampleName);
+      if (fuzzy == null) {
+        continue;
+      }
+      int idx = registry.getTrackIndex(fuzzy);
+      if (idx >= 0) {
+        loader.bindSampleToTrack(sampleName, idx);
+      }
+    }
+  }
+
+  /**
+   * Unique best fuzzy match for {@code sampleName} against track / BAM names, or
+   * null when none / tied. Only strong prefix-extension scores count
+   * ({@code >=} {@link #MIN_FUZZY_TRACK_BIND_SCORE}).
+   */
+  static SampleTrack findUniqueFuzzyMatchingTrack(SampleRegistry registry, String sampleName) {
+    if (registry == null) {
+      return null;
+    }
+    String stem = SampleRegistry.normalizeNameKey(sampleName);
+    if (stem.isEmpty()) {
+      return null;
+    }
+    SampleTrack best = null;
+    int bestScore = -1;
+    boolean tied = false;
+    for (SampleTrack track : registry.getSampleTracks()) {
+      if (track == null) {
+        continue;
+      }
+      int score = scoreTrackAgainstStem(track, stem);
+      // Weak LCP (cohort prefixes like 1063_cnv_CRC-SW-) must not bind peer VCFs.
+      if (score < MIN_FUZZY_TRACK_BIND_SCORE) {
+        continue;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = track;
+        tied = false;
+      } else if (score == bestScore && track != best) {
+        tied = true;
+      }
+    }
+    return tied ? null : best;
+  }
+
+  /** Best {@link #scoreBamNameAgainstStem} across track display/name and sample basenames. */
+  static int scoreTrackAgainstStem(SampleTrack track, String stem) {
+    if (track == null || stem == null || stem.isEmpty()) {
+      return -1;
+    }
+    int best = -1;
+    best = Math.max(best, scoreBamNameAgainstStem(stem, SampleRegistry.normalizeNameKey(track.getDisplayName())));
+    best = Math.max(best, scoreBamNameAgainstStem(stem, SampleRegistry.normalizeNameKey(track.getName())));
+    for (Sample sample : track.getSamples()) {
+      if (sample == null) {
+        continue;
+      }
+      best = Math.max(best, scoreBamNameAgainstStem(stem, SampleRegistry.normalizeNameKey(sample.getName())));
+      if (sample.getPath() != null && sample.getPath().getFileName() != null) {
+        best = Math.max(
+            best,
+            scoreBamNameAgainstStem(
+                stem, SampleRegistry.normalizeNameKey(sample.getPath().getFileName().toString())));
+      }
+    }
+    return best;
+  }
+
+  private static SampleTrack findTrackOwningBam(SampleRegistry registry, Path bamPath) {
+    if (registry == null || bamPath == null) {
+      return null;
+    }
     for (SampleTrack track : registry.getSampleTracks()) {
       if (track == null) {
         continue;
@@ -2996,12 +3320,122 @@ public class SampleDataManager {
         if (sample == null || sample.getDataType() != Sample.DataType.BAM || sample.getPath() == null) {
           continue;
         }
-        if (pathKey.equals(sample.getPath().toAbsolutePath().normalize().toString())) {
-          return true;
+        if (sameSamplePath(sample.getPath(), bamPath)) {
+          return track;
         }
       }
     }
+    return null;
+  }
+
+  private static boolean isBamPathAlreadyOpen(SampleRegistry registry, Path bamPath) {
+    return findTrackOwningBam(registry, bamPath) != null;
+  }
+
+  private static boolean trackHasSamplePath(SampleTrack track, Path path) {
+    if (track == null || path == null) {
+      return false;
+    }
+    for (Sample sample : track.getSamples()) {
+      if (sample != null && sample.getPath() != null && sameSamplePath(sample.getPath(), path)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  /** Absolute-normalize equality, with {@link Files#isSameFile} fallback for symlinks. */
+  static boolean sameSamplePath(Path a, Path b) {
+    if (a == null || b == null) {
+      return false;
+    }
+    Path na = a.toAbsolutePath().normalize();
+    Path nb = b.toAbsolutePath().normalize();
+    if (na.equals(nb)) {
+      return true;
+    }
+    try {
+      return Files.exists(na) && Files.exists(nb) && Files.isSameFile(na, nb);
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Move a VCF sample mapping onto the track that already owns the companion BAM.
+   * Removes an empty orphan VCF-only track when safe (no remaining samples).
+   */
+  private static void remapVcfSampleOntoBamTrack(
+      VariantLoader loader,
+      SampleRegistry registry,
+      String sampleName,
+      SampleTrack vcfTrack,
+      SampleTrack bamTrack,
+      Path vcfPath) {
+    if (loader == null || registry == null || bamTrack == null || vcfPath == null) {
+      return;
+    }
+    int ownerIndex = registry.getTrackIndex(bamTrack);
+    if (ownerIndex < 0) {
+      return;
+    }
+    loader.bindSampleToTrack(sampleName, ownerIndex);
+    addVcfSampleIfMissing(bamTrack, vcfPath);
+    preferShorterTrackName(bamTrack, sampleName);
+
+    if (vcfTrack == null || vcfTrack == bamTrack) {
+      return;
+    }
+    removeVcfSampleIfPresent(vcfTrack, vcfPath);
+    if (vcfTrack.getSamples().isEmpty()) {
+      removeOrphanTrackAdjustingLoader(registry, loader, vcfTrack);
+    }
+  }
+
+  private static void removeVcfSampleIfPresent(SampleTrack track, Path vcfPath) {
+    if (track == null || vcfPath == null) {
+      return;
+    }
+    String pathKey = vcfPath.toAbsolutePath().normalize().toString();
+    List<Sample> samples = track.getSamples();
+    for (int i = samples.size() - 1; i >= 0; i--) {
+      Sample sample = samples.get(i);
+      if (sample == null || sample.getDataType() != Sample.DataType.VCF || sample.getPath() == null) {
+        continue;
+      }
+      if (pathKey.equals(sample.getPath().toAbsolutePath().normalize().toString())) {
+        track.removeSample(i);
+      }
+    }
+  }
+
+  /**
+   * Drop an empty track and shift this loader's mapped indices that sat above it.
+   * Only safe when the track has no samples left.
+   */
+  private static void removeOrphanTrackAdjustingLoader(
+      SampleRegistry registry, VariantLoader loader, SampleTrack orphan) {
+    if (registry == null || orphan == null || !orphan.getSamples().isEmpty()) {
+      return;
+    }
+    int removedIndex = registry.getTrackIndex(orphan);
+    if (removedIndex < 0) {
+      return;
+    }
+    registry.getSampleTracks().remove(removedIndex);
+    orphan.setRegistryIndex(-1);
+    if (removedIndex < registry.getSampleList().size()) {
+      registry.getSampleList().remove(removedIndex);
+    }
+    if (loader == null) {
+      return;
+    }
+    for (Map.Entry<String, Integer> entry : new ArrayList<>(loader.getSampleMapping().entrySet())) {
+      Integer idx = entry.getValue();
+      if (idx != null && idx > removedIndex) {
+        loader.bindSampleToTrack(entry.getKey(), idx - 1);
+      }
+    }
   }
 
   /**
@@ -3009,6 +3443,8 @@ public class SampleDataManager {
    * names that continue with pipeline suffixes (e.g. {@code .final_chr6_…}).
    */
   private static final int MIN_BAM_NAME_PREFIX_MATCH = 12;
+  /** Delimiter-bounded prefix extension ({@code short → long_stem}); weak LCP scores are below this. */
+  static final int MIN_FUZZY_TRACK_BIND_SCORE = 500_000;
 
   /**
    * Look beside the VCF for {@code <stem>.bam} / {@code .cram} where stem is the
@@ -3388,21 +3824,17 @@ public class SampleDataManager {
 
   /**
    * Copy rendering + per-file visibility/transparent flags from {@code source}
-   * onto every other sample track. Flags are applied by ordinal within each
-   * data type (1st VCF→1st VCF, 2nd→2nd, …) so mixed transparent patterns
-   * are preserved rather than broadcasting one file's setting to all.
+   * onto every other sample track. Files are matched by data type plus a stable
+   * role suffix (e.g. {@code _somatic_PASS}, {@code _hc}) relative to each
+   * track's BAM stem, not by ordinal — so missing/reordered files do not shift
+   * settings onto the wrong companion.
    */
   public static void applyTrackSettingsToAll(SampleTrack source) {
     if (source == null) {
       return;
     }
     SampleRegistry registry = ServiceRegistry.getInstance().getSampleRegistry();
-    List<Sample> sourceBams = samplesOfType(source, Sample.DataType.BAM);
-    List<Sample> sourceBeds = samplesOfType(source, Sample.DataType.BED);
-    List<Sample> sourceVcfs = samplesOfType(source, Sample.DataType.VCF);
-    List<Sample> sourceTables = samplesOfType(source, Sample.DataType.TABLE);
-    List<Sample> sourceAb1s = samplesOfType(source, Sample.DataType.AB1);
-    List<Sample> sourceBigWigs = samplesOfType(source, Sample.DataType.BIGWIG);
+    sortTrackSamples(source);
 
     boolean touchedVcfVisibility = false;
     for (SampleTrack track : registry.getSampleTracks()) {
@@ -3410,18 +3842,65 @@ public class SampleDataManager {
         continue;
       }
       track.setSignalLayout(source.getSignalLayout());
-      List<Sample> targetBams = samplesOfType(track, Sample.DataType.BAM);
-      List<Sample> targetBeds = samplesOfType(track, Sample.DataType.BED);
-      List<Sample> targetVcfs = samplesOfType(track, Sample.DataType.VCF);
-      List<Sample> targetTables = samplesOfType(track, Sample.DataType.TABLE);
-      List<Sample> targetAb1s = samplesOfType(track, Sample.DataType.AB1);
-      List<Sample> targetBigWigs = samplesOfType(track, Sample.DataType.BIGWIG);
+      sortTrackSamples(track);
+      if (applySampleSettingsByRole(source, track, Sample.DataType.VCF)) {
+        touchedVcfVisibility = true;
+      }
+      applySampleSettingsByRole(source, track, Sample.DataType.BAM);
+      applySampleSettingsByRole(source, track, Sample.DataType.BED);
+      applySampleSettingsByRole(source, track, Sample.DataType.TABLE);
+      applySampleSettingsByRole(source, track, Sample.DataType.AB1);
+      applySampleSettingsByRole(source, track, Sample.DataType.BIGWIG);
+    }
 
-      for (int i = 0; i < targetBams.size() && i < sourceBams.size(); i++) {
-        Sample from = sourceBams.get(i);
-        Sample to = targetBams.get(i);
+    ProjectSessionState.get().markDirty();
+    if (touchedVcfVisibility) {
+      afterVcfVisibilityChanged(VcfManager.getInstance().hasVisibleVcfSample());
+    } else {
+      GenomicCanvas.update.set(!GenomicCanvas.update.get());
+    }
+  }
+
+  /**
+   * Copy visibility/overlay (and BAM draw flags) from {@code source} onto
+   * {@code target} for one data type, matching by {@link #sampleFileRoleKey}.
+   *
+   * @return true if any VCF visibility changed
+   */
+  private static boolean applySampleSettingsByRole(
+      SampleTrack source, SampleTrack target, Sample.DataType type) {
+    boolean touchedVcfVisibility = false;
+    List<Sample> sourceSamples = samplesOfType(source, type);
+    List<Sample> targetSamples = samplesOfType(target, type);
+    if (sourceSamples.isEmpty() || targetSamples.isEmpty()) {
+      return false;
+    }
+    Map<String, Sample> sourceByRole = new LinkedHashMap<>();
+    for (Sample sample : sourceSamples) {
+      String role = sampleFileRoleKey(sample, source);
+      sourceByRole.putIfAbsent(role, sample);
+    }
+    for (int i = 0; i < targetSamples.size(); i++) {
+      Sample to = targetSamples.get(i);
+      Sample from = sourceByRole.get(sampleFileRoleKey(to, target));
+      // Role keys diverge when BAM stems differ or a track has no BAM (stem falls
+      // back to display name). Fall back to sorted ordinal / single-source match.
+      if (from == null && sourceSamples.size() == targetSamples.size()) {
+        from = sourceSamples.get(i);
+      } else if (from == null && sourceSamples.size() == 1) {
+        from = sourceSamples.get(0);
+      }
+      if (from == null) {
+        continue;
+      }
+      if (type == Sample.DataType.VCF && to.visible != from.visible) {
         to.visible = from.visible;
-        to.overlay = from.overlay;
+        touchedVcfVisibility = true;
+      } else {
+        to.visible = from.visible;
+      }
+      to.overlay = from.overlay;
+      if (type == Sample.DataType.BAM) {
         AlignmentFile fromBam = from.getBamFile();
         AlignmentFile toBam = to.getBamFile();
         if (fromBam != null && toBam != null) {
@@ -3431,49 +3910,8 @@ public class SampleDataManager {
           toBam.setCoverageOnlyMode(fromBam.isCoverageOnlyMode());
         }
       }
-      for (int i = 0; i < targetBeds.size() && i < sourceBeds.size(); i++) {
-        Sample from = sourceBeds.get(i);
-        Sample to = targetBeds.get(i);
-        to.visible = from.visible;
-        to.overlay = from.overlay;
-      }
-      for (int i = 0; i < targetVcfs.size() && i < sourceVcfs.size(); i++) {
-        Sample from = sourceVcfs.get(i);
-        Sample to = targetVcfs.get(i);
-        if (to.visible != from.visible) {
-          to.visible = from.visible;
-          touchedVcfVisibility = true;
-        }
-        to.overlay = from.overlay;
-      }
-      for (int i = 0; i < targetTables.size() && i < sourceTables.size(); i++) {
-        Sample from = sourceTables.get(i);
-        Sample to = targetTables.get(i);
-        if (to.visible != from.visible) {
-          to.visible = from.visible;
-        }
-        to.overlay = from.overlay;
-      }
-      for (int i = 0; i < targetAb1s.size() && i < sourceAb1s.size(); i++) {
-        Sample from = sourceAb1s.get(i);
-        Sample to = targetAb1s.get(i);
-        to.visible = from.visible;
-        to.overlay = from.overlay;
-      }
-      for (int i = 0; i < targetBigWigs.size() && i < sourceBigWigs.size(); i++) {
-        Sample from = sourceBigWigs.get(i);
-        Sample to = targetBigWigs.get(i);
-        to.visible = from.visible;
-        to.overlay = from.overlay;
-      }
     }
-
-    ProjectSessionState.get().markDirty();
-    if (touchedVcfVisibility) {
-      afterVcfVisibilityChanged(VcfManager.getInstance().hasVisibleVcfSample());
-    } else {
-      GenomicCanvas.update.set(!GenomicCanvas.update.get());
-    }
+    return touchedVcfVisibility;
   }
 
   private static List<Sample> samplesOfType(SampleTrack track, Sample.DataType type) {
@@ -3487,6 +3925,99 @@ public class SampleDataManager {
       }
     }
     return out;
+  }
+
+  /**
+   * Stable sidebar/settings order: data type, then role suffix relative to the
+   * track BAM stem (PASS / raw / hc stay aligned across samples).
+   */
+  static void sortTrackSamples(SampleTrack track) {
+    if (track == null || track.getSamples().size() < 2) {
+      return;
+    }
+    track.getSamples().sort((a, b) -> {
+      if (a == null && b == null) {
+        return 0;
+      }
+      if (a == null) {
+        return 1;
+      }
+      if (b == null) {
+        return -1;
+      }
+      int typeCmp = Integer.compare(a.getDataType().ordinal(), b.getDataType().ordinal());
+      if (typeCmp != 0) {
+        return typeCmp;
+      }
+      int roleCmp = sampleFileRoleKey(a, track).compareToIgnoreCase(sampleFileRoleKey(b, track));
+      if (roleCmp != 0) {
+        return roleCmp;
+      }
+      String an = a.getPath() != null && a.getPath().getFileName() != null
+          ? a.getPath().getFileName().toString() : a.getName();
+      String bn = b.getPath() != null && b.getPath().getFileName() != null
+          ? b.getPath().getFileName().toString() : b.getName();
+      return an.compareToIgnoreCase(bn);
+    });
+  }
+
+  /**
+   * Role key for matching companion files across samples: {@code TYPE|suffix}
+   * where suffix is the filename stem after stripping this track's BAM/alignment
+   * stem (or display name). Examples: {@code VCF|_somatic_PASS}, {@code VCF|_hc},
+   * {@code BAM|} for the primary BAM.
+   */
+  static String sampleFileRoleKey(Sample sample, SampleTrack track) {
+    if (sample == null) {
+      return "";
+    }
+    Sample.DataType type = sample.getDataType();
+    String stem = samplePathStem(sample);
+    String base = alignmentStemForTrack(track);
+    String role = stem;
+    if (!base.isEmpty()) {
+      if (stem.equalsIgnoreCase(base)) {
+        role = "";
+      } else if (stem.length() > base.length()
+          && stem.regionMatches(true, 0, base, 0, base.length())
+          && isNameBoundary(stem, base.length())) {
+        role = stem.substring(base.length());
+      } else {
+        String id = SampleRegistry.normalizeNameKey(track != null ? track.getDisplayName() : "");
+        if (!id.isEmpty()
+            && stem.length() > id.length()
+            && stem.regionMatches(true, 0, id, 0, id.length())
+            && isNameBoundary(stem, id.length())) {
+          role = stem.substring(id.length());
+        }
+      }
+    }
+    return type.name() + "|" + role.toLowerCase(Locale.ROOT);
+  }
+
+  private static String alignmentStemForTrack(SampleTrack track) {
+    if (track == null) {
+      return "";
+    }
+    for (Sample sample : track.getSamples()) {
+      if (sample != null && sample.getDataType() == Sample.DataType.BAM) {
+        String stem = samplePathStem(sample);
+        if (!stem.isEmpty()) {
+          return stem;
+        }
+      }
+    }
+    return SampleRegistry.normalizeNameKey(track.getDisplayName());
+  }
+
+  private static String samplePathStem(Sample sample) {
+    if (sample == null) {
+      return "";
+    }
+    if (sample.getPath() != null && sample.getPath().getFileName() != null) {
+      return SampleRegistry.normalizeNameKey(sample.getPath().getFileName().toString());
+    }
+    return SampleRegistry.normalizeNameKey(sample.getName());
   }
 
   /**
